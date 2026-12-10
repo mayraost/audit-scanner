@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Multi-Stage: build (TS) → deps-prod (semver) → runner (node26-alpine + trivy).
 # Gotcha-Vermerk: aquasec/trivy:0.68.0 existiert auf Docker Hub MAHR (404, Tags
-# rotieren) — gepinnt ist 0.76.2 (05.11.2026), bei Upgrade unten anpassen.
+# rotieren) — gepinnt ist 0.77.0 (01.12.2026), bei Upgrade unten anpassen.
 # Trivy ist der Trust-Root der ganzen Audit-Pipeline → Tag UND Index-Digest
 # gepinnt (Tag-Re-Pointing würde fremden Scanner-Code einbauen).
 # Seit v1.8.2 trackt der eigene Image-Scan Digest-Pins weiter: der TAG wird auf
@@ -26,7 +26,7 @@ FROM node:26.13.1-alpine3.24 AS runner
 ENV NODE_ENV=production
 ENV TZ=Europe/Berlin
 ENV TRIVY_CACHE_DIR=/app/.cache/trivy
-COPY --from=aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb /usr/local/bin/trivy /usr/local/bin/trivy
+COPY --from=aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 /usr/local/bin/trivy /usr/local/bin/trivy
 # TZ=Europe/Berlin: Busybox-crond löst Zeitzonen via zoneinfo auf → tzdata nötig
 # git: Renovate (`--platform=local`) arbeitet auf einem echten Checkout (v1.7.0)
 RUN apk add --no-cache tzdata git
