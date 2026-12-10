@@ -1,19 +1,12 @@
-// Fix-PRs (opt-in, ENABLE_FIX_PRS=1): REST-only, kein git clone (Spec §5).
-// - Branch cve-audit/fixes-<YYYY-MM-DD> ab Default-Branch-Head
-// - PR-POLICY: IMMER PR erzeugen, wenn fixbare Findings vorliegen — egal in
-//   welchem Manifest/Ökosystem (kein Repo-Level-Ökosystem-Gate mehr!). Findings
-//   OHNE first_patched → kein PR-Inhalt, nur Telegram-Warnung (scan.ts).
-// - npm-Familie: package.json via GET→PUT /contents; sha = BLOB-SHA (Gotcha 1!).
-//   Manifest-Ort stammt aus dem Trivy-Evidence-Pfad (per-Finding, nicht Repo-Root):
-//   direkte Bumps in dependencies/…, transitive via `overrides` bzw.
-//   pnpm `overrides` in pnpm-workspace.yaml (pnpm>=12). Lockfile-Regen im selben
-//   Manifestverzeichnis.
-// - pip: requirements.txt-Zeile pkg==X (bzw. >=X) auf gepatchte Version bumped,
-//    mit Inline-Kommentar `# cve-audit GHSA-…: old → new`.
-// - Lockfile-Regen: tmp-Dir + `npm install --package-lock-only --ignore-scripts`
-//   bzw. pnpm `install --lockfile-only` via corepack; Lockfile per PUT (Spec Gotcha 2:
-//   base64 ohne Zeilenumbrüche)
-// - PR via POST /pulls; Dedupe: max 1 PR/Repo/Tag (day-scoped Branch + open-PR-Check)
+// High/Critical-CVE-Fixes (opt-in, ENABLE_FIX_PRS=1): REST-only, kein git clone.
+// Branch + PR verwaltet update-branch.ts; hier werden nur Commits auf den Branch
+// geschrieben. Idempotent: ein zweiter Lauf ohne Neues erzeugt keinen Commit.
+// - npm-Familie: Manifest-Ort aus dem Trivy-Evidenzpfad; direkte Bumps in
+//   dependencies/…, transitive via `overrides` bzw. pnpm-workspace.yaml.
+// - pip: requirements.txt-Zeile auf die gepatchte Version.
+// - Lockfile-Regen VOR jedem Schreiben (npm/pnpm): scheitert er, bleibt das
+//   Verzeichnis unangetastet — der Branch lebt weiter, Halbstände blieben sonst.
+// - Nie zurückstufen: steht auf dem Branch schon eine gleich/neuere Version, bleibt sie.
 
 import { execFile } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -23,10 +16,10 @@ import { promisify } from 'node:util';
 
 import semver from 'semver';
 
-import { OWNER, log, parseIsoDateKey } from './config.js';
-import { b64, decodeB64, ghFetch, ghJson, ghJsonOrNull } from './github.js';
+import { log } from './config.js';
 import { generatePrBodyCveSections } from './llm.js';
 import type { RepoInfo } from './inventory.js';
+import { readFile, type ApplyResult, type FileDeps } from './update-branch.js';
 
 export interface FixFinding {
   pkg: string;
@@ -41,15 +34,6 @@ export interface FixFinding {
   manifestPath: string;
 }
 
-export interface FixResult {
-  status: 'created' | 'exists' | 'skipped' | 'failed';
-  prUrl?: string;
-  prNumber?: number;
-  branch?: string;
-  bumped?: string[];
-  note?: string;
-}
-
 const SECTIONS = [
   'dependencies',
   'devDependencies',
@@ -58,10 +42,6 @@ const SECTIONS = [
 ] as const;
 
 const execFileP = promisify(execFile);
-
-export function fixBranchName(date = new Date()): string {
-  return `cve-audit/fixes-${parseIsoDateKey(date)}`;
-}
 
 /** npm-Familie: dir-Prefix für contents-API aus einem repo-relativen Pfad. */
 function dirPrefix(rel: string): string {
@@ -97,188 +77,127 @@ function groupByManifest(
   return out;
 }
 
-export async function createFixPr(
+/** Commits für alle fixbaren Findings auf `branch` schreiben. */
+export async function applyCveFixes(
   repo: RepoInfo,
-  findings: FixFinding[]
-): Promise<FixResult> {
-  if (findings.length === 0) return { status: 'skipped', note: 'keine verwertbaren Fixes' };
-  // HARD GUARD: archivierte Repos bekommen nie Fix-PRs (Dreifach-Absicherung:
-  // inventory-skip + dieser Pre-Check + State-Reconciliation).
-  if (repo.archived) {
-    return { status: 'skipped', note: 'Repo archived — kein Fix-PR (hard guard)' };
-  }
-  if (findings.every((f) => !f.patched)) {
-    return { status: 'skipped', note: 'kein first_patched_version verfügbar' };
-  }
-  // Kein Ökosystem-Gate: PR für ALLE Manifests/Ökosysteme (pip/npm/pnpm/yarn),
-  // gruppiert nach Trivy-Evidenzpfad; unmögliche Fälle je Manifest als Note.
+  branch: string,
+  findings: FixFinding[],
+  deps: FileDeps
+): Promise<ApplyResult> {
   const supportable: ReadonlySet<string> = new Set(['npm', 'pnpm', 'yarn', 'pip']);
-  const anySupportable = findings.some((f) => f.patched && supportable.has(f.manifestEco));
-  if (!anySupportable) {
-    return {
-      status: 'skipped',
-      note: `kein Auto-Fix möglich für Ökosystem(e): ${[...new Set(findings.map((f) => f.manifestEco))].join(', ')}`,
-    };
+  const bumped: string[] = [];
+  const overridesAdded: string[] = [];
+  const notes: string[] = [];
+  let lockNote: string | null = null;
+
+  const unsupported = findings.filter((f) => f.patched && !supportable.has(f.manifestEco));
+  if (unsupported.length > 0) {
+    notes.push(
+      `kein Auto-Fix möglich für Ökosystem(e): ${[...new Set(unsupported.map((f) => f.manifestEco))].join(', ')}`
+    );
   }
 
-  const branch = fixBranchName();
-  try {
-    // Offenen PR zur Branch-ID checken (Dedupe, auch wenn Branch schon existiert)
-    const existing = await findOpenPr(repo.name, branch);
-    if (existing) return { status: 'exists', prUrl: existing.url, prNumber: existing.number, branch };
+  for (const group of groupByManifest(findings.filter((f) => f.patched && supportable.has(f.manifestEco)))) {
+    const names = group.findings.map((f) => f.pkg).join(', ');
+    if (group.eco === 'pip') {
+      const reqPath = group.dir; // = requirements.txt-Repo-Pfad
+      const req = await readFile(deps, repo.name, reqPath, branch);
+      if (!req) {
+        notes.push(`pip: ${reqPath} fehlt auf Branch — ${names} nicht automatisch fixbar`);
+        continue;
+      }
+      const { updated, bumped: pb } = bumpRequirementsTxt(req.text, group.findings);
+      if (!updated) continue;
+      await deps.contentsPut(
+        repo.name,
+        reqPath,
+        branch,
+        req.sha,
+        updated,
+        `chore(cve-audit): bump ${names} in ${reqPath}`
+      );
+      bumped.push(...pb);
+      continue;
+    }
 
-    // Base-SHA (Default-Branch-Head) ermitteln + Branch anlegen (idempotent)
-    const ref = await ghJson<{ object: { sha: string } }>(
-      `/repos/${OWNER}/${repo.name}/git/ref/heads/${repo.defaultBranch}`
-    );
-    const created = await tryCreateRef(repo.name, branch, ref.object.sha);
-    if (created === 'ref-exists') {
-      const openNow = await findOpenPr(repo.name, branch);
-      if (openNow) return { status: 'exists', prUrl: openNow.url, prNumber: openNow.number, branch };
-      // Crash-Rest (v1.8.1): Branch ohne PR → neu aufsetzen, sonst bliebe der
-      // Fix-PR für immer aus (Lauf starb zwischen createRef und createPr).
-      log(`Fix-PR ${repo.name}: Branch ${branch} existiert ohne offenen PR — wird neu aufgesetzt.`);
-      await deleteRef(repo.name, branch);
-      if ((await tryCreateRef(repo.name, branch, ref.object.sha)) === 'ref-exists') {
-        return { status: 'failed', branch, note: `Branch ${branch} ließ sich nicht neu aufsetzen` };
+    // npm-Familie: package.json im Evidenz-Verzeichnis (dir '' = Repo-Root)
+    const pkgPath = `${group.dir}package.json`;
+    const pkg = await readFile(deps, repo.name, pkgPath, branch);
+    if (!pkg) {
+      notes.push(`${pkgPath} fehlt auf Branch — ${names} nicht automatisch fixbar`);
+      continue;
+    }
+    const { updatedPkg, bumped: b, overridesAdded: o } = applyBumps(pkg.text, group.eco, group.findings);
+    if (!updatedPkg) continue;
+
+    // pnpm >= 12 liest pnpm.overrides aus package.json NICHT mehr → top-level
+    // Block in pnpm-workspace.yaml (Root).
+    let workspace: { sha?: string; text: string; updated: string } | null = null;
+    if (group.eco === 'pnpm' && o.length > 0) {
+      const file = await readFile(deps, repo.name, 'pnpm-workspace.yaml', branch);
+      const text = file?.text ?? '';
+      workspace = { sha: file?.sha, text, updated: renderPnpmWorkspaceYaml(text, parseOverridesAdded(o)) };
+    }
+    const workspaceChanged = workspace !== null && workspace.updated !== workspace.text;
+    // Nur schreiben, wenn sich inhaltlich etwas ändert (kein Format-Churn).
+    const pkgChanged = JSON.stringify(JSON.parse(pkg.text)) !== JSON.stringify(JSON.parse(updatedPkg));
+    if (!pkgChanged && !workspaceChanged) continue;
+
+    // Lockfile VOR dem Schreiben regenerieren (alles-oder-nichts).
+    const lock = lockfilePath(group.eco, null);
+    const lockPath = lock ? `${group.dir}${lock}` : null;
+    const lockFile = lockPath ? await readFile(deps, repo.name, lockPath, branch) : null;
+    let lockContent: string | null = null;
+    if (lockFile) {
+      const regen = await deps.regenerate(
+        group.eco,
+        updatedPkg,
+        lockFile.text,
+        workspace ? { 'pnpm-workspace.yaml': workspace.updated } : undefined
+      );
+      if (regen.changed && regen.content !== undefined) {
+        lockContent = regen.content;
+      } else if (regen.note && regen.content === undefined) {
+        // yarn hat keinen Auto-Regen → Manifest trotzdem, mit Hinweis.
+        if (group.eco !== 'yarn') {
+          notes.push(`${pkgPath}: ${regen.note} — ${names} nicht angewandt`);
+          continue;
+        }
+        lockNote = regen.note;
       }
     }
 
-    const bumped: string[] = [];
-    const overridesAdded: string[] = [];
-    const notes: string[] = [];
-    let pnpmWorkspaceYaml: string | null = null;
-    let lockNote: string | null = null;
-
-    for (const group of groupByManifest(findings.filter((f) => f.patched && supportable.has(f.manifestEco)))) {
-      if (group.eco === 'pip') {
-        const reqPath = group.dir; // = requirements.txt-Repo-Pfad
-        const reqFile = await ghJsonOrNull<{ sha: string; content: string }>(
-          `/repos/${OWNER}/${repo.name}/contents/${reqPath}?ref=${encodeURIComponent(branch)}`
-        );
-        if (!reqFile) {
-          notes.push(`pip: ${reqPath} fehlt auf Branch — ${group.findings.map((f) => f.pkg).join(', ')} nicht automatisch fixbar`);
-          continue;
-        }
-        const { updated, bumped: pb } = bumpRequirementsTxt(decodeB64(reqFile.content), group.findings);
-        if (!updated) {
-          notes.push(`pip: ${reqPath} — keine anpassbare Zeile(en) für ${group.findings.map((f) => f.pkg).join(', ')}`);
-          continue;
-        }
-        await putContent(
-          repo.name,
-          reqPath,
-          branch,
-          reqFile.sha,
-          updated,
-          `chore(cve-audit): bump ${group.findings.map((f) => f.pkg).join(', ')} in ${reqPath}`
-        );
-        for (const line of pb) bumped.push(line);
-        continue;
-      }
-
-      // npm-Familie: package.json im Evidenz-Verzeichnis (dir '' = Repo-Root)
-      const pkgPath = `${group.dir}package.json`;
-      const pkgFile = await ghJsonOrNull<{ sha: string; content: string }>(
-        `/repos/${OWNER}/${repo.name}/contents/${pkgPath}?ref=${encodeURIComponent(branch)}`
+    if (lockContent !== null) {
+      await deps.contentsPut(repo.name, lockPath!, branch, lockFile!.sha, lockContent, `chore(cve-audit): regen ${lockPath}`);
+    }
+    if (workspaceChanged) {
+      await deps.contentsPut(
+        repo.name,
+        'pnpm-workspace.yaml',
+        branch,
+        workspace!.sha,
+        workspace!.updated,
+        'chore(cve-audit): pnpm overrides in pnpm-workspace.yaml'
       );
-      if (!pkgFile) {
-        notes.push(`${pkgPath} fehlt auf Branch — ${group.findings.map((f) => f.pkg).join(', ')} nicht automatisch fixbar`);
-        continue;
-      }
-      const { updatedPkg, bumped: b, overridesAdded: o } = applyBumps(
-        decodeB64(pkgFile.content),
-        group.eco,
-        group.findings
-      );
-      if (!updatedPkg) {
-        notes.push(`${pkgPath}: bereits gepatcht oder unveränderbar (${group.findings.map((f) => f.pkg).join(', ')})`);
-        continue;
-      }
-      for (const line of b) bumped.push(line);
-      for (const line of o) overridesAdded.push(line);
-      await putContent(
+      overridesAdded.push(...o);
+    }
+    if (pkgChanged) {
+      await deps.contentsPut(
         repo.name,
         pkgPath,
         branch,
-        pkgFile.sha,
+        pkg.sha,
         updatedPkg,
         `chore(cve-audit): bump vulnerable dependencies in ${pkgPath}`
       );
-
-      // pnpm >= 12 liest pnpm.overrides aus package.json NICHT mehr ("The pnpm field
-      // is no longer read") → overrides als top-level Block in pnpm-workspace.yaml (Root).
-      if (group.eco === 'pnpm' && o.length > 0 && pnpmWorkspaceYaml === null) {
-        try {
-          pnpmWorkspaceYaml = await renderPnpmWorkspaceOverrides(repo.name, branch, parseOverridesAdded(o));
-        } catch (err) {
-          log(`Fix-PR ${repo.name}: pnpm-workspace.yaml-Update fehlgeschlagen: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-
-      // Lockfile im selben Manifestverzeichnis regenerieren und pushen (nur wenn geändert)
-      const lock = lockfilePath(group.eco, null);
-      if (lock) {
-        const lockPath = `${group.dir}${lock}`;
-        const lockFile = await ghJsonOrNull<{ sha: string; content: string }>(
-          `/repos/${OWNER}/${repo.name}/contents/${lockPath}?ref=${encodeURIComponent(branch)}`
-        );
-        if (lockFile) {
-          const regenerated = await regenerateLockfile(
-            group.eco,
-            updatedPkg,
-            decodeB64(lockFile.content),
-            pnpmWorkspaceYaml !== null ? { 'pnpm-workspace.yaml': pnpmWorkspaceYaml } : undefined
-          );
-          if (regenerated.changed && regenerated.content !== undefined) {
-            await putContent(
-              repo.name,
-              lockPath,
-              branch,
-              lockFile.sha,
-              regenerated.content,
-              `chore(cve-audit): regen ${lockPath}`
-            );
-          } else if (regenerated?.note != null) {
-            lockNote = regenerated.note;
-          }
-        }
-      }
+      if (group.eco !== 'pnpm') overridesAdded.push(...o);
     }
-
-    if (bumped.length === 0 && overridesAdded.length === 0) {
-      return {
-        status: 'skipped',
-        branch,
-        note: notes.length > 0 ? notes.join('; ').slice(0, 280) : 'keine fixbaren Deps',
-      };
-    }
-
-    const pr = await ghJson<{ html_url: string; number: number }>(
-      `/repos/${OWNER}/${repo.name}/pulls`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          title: 'chore(cve-audit): bump vulnerable dependencies',
-          head: branch,
-          base: repo.defaultBranch,
-          body: await prBody(repo.name, findings, bumped, overridesAdded, lockNote, notes),
-        }),
-      }
-    );
-    return { status: 'created', prUrl: pr.html_url, prNumber: pr.number, branch, bumped };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    log(`WARN: Fix-PR für ${repo.name} fehlgeschlagen: ${msg}`);
-    return { status: 'failed', branch, note: msg.slice(0, 300) };
+    bumped.push(...b);
   }
-}
 
-async function findOpenPr(repo: string, branch: string): Promise<{ url: string; number: number } | null> {
-  const prs = await ghJsonOrNull<Array<{ html_url: string; number: number }>>(
-    `/repos/${OWNER}/${repo}/pulls?state=open&head=${OWNER}:${encodeURIComponent(branch)}`
-  );
-  return prs && prs.length > 0 ? { url: prs[0]!.html_url, number: prs[0]!.number } : null;
+  const changes = [...bumped, ...overridesAdded];
+  if (changes.length === 0) return { changes, notes };
+  return { changes, notes, body: await prBody(repo.name, findings, bumped, overridesAdded, lockNote, notes) };
 }
 
 /** "pkg → version"-Einträge aus overridesAdded zurück in eine Map zerlegen. */
@@ -289,42 +208,6 @@ function parseOverridesAdded(entries: string[]): Record<string, string> {
     if (m) map[m[1]!] = m[2]!;
   }
   return map;
-}
-
-/**
- * overrides als top-level Block in pnpm-workspace.yaml rendern und ins Repo
- * schreiben (pnpm >= 12: pnpm.overrides in package.json wird nicht mehr gelesen).
- * Merge: existierende Einträge bleiben, neue überschreiben. Return: gerenderter
- * YAML-Content (für das tmp-Dir des Lockfile-Regens). Überspringer-Fallback lämpt.
- */
-async function renderPnpmWorkspaceOverrides(
-  repo: string,
-  branch: string,
-  ov: Record<string, string>
-): Promise<string> {
-  const file = await ghJsonOrNull<{ sha: string; content: string }>(
-    `/repos/${OWNER}/${repo}/contents/pnpm-workspace.yaml?ref=${encodeURIComponent(branch)}`
-  );
-  const text = file ? decodeB64(file.content) : '';
-  const updated = renderPnpmWorkspaceYaml(text, ov);
-
-  const res = await ghFetch(
-    `/repos/${OWNER}/${repo}/contents/pnpm-workspace.yaml?branch=${encodeURIComponent(branch)}`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({
-        message: 'chore(cve-audit): pnpm overrides in pnpm-workspace.yaml',
-        content: b64(updated),
-        sha: file?.sha,
-        branch,
-      }),
-    }
-  );
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`pnpm-workspace.yaml PUT ${res.status}: ${body.slice(0, 200)}`);
-  }
-  return updated;
 }
 
 /** pnpm-workspace.yaml-Text mit gemergtem flachem overrides-Block neu rendern. */
@@ -353,36 +236,6 @@ function renderPnpmWorkspaceYaml(text: string, ov: Record<string, string>): stri
     return text.slice(0, m.index) + block + text.slice(m.index + m[0]!.length);
   }
   return text.replace(/\n*$/, '\n\n') + block;
-}
-
-async function tryCreateRef(
-  repo: string,
-  branch: string,
-  sha: string
-): Promise<'created' | 'ref-exists'> {
-  const res = await ghFetch(`/repos/${OWNER}/${repo}/git/refs`, {
-    method: 'POST',
-    body: JSON.stringify({ ref: `refs/heads/${branch}`, sha }),
-  });
-  if (res.ok) return 'created';
-  const body = await res.text();
-  if (res.status === 422 && /exists/i.test(body)) return 'ref-exists';
-  throw new Error(`ref-create ${res.status}: ${body.slice(0, 200)}`);
-}
-
-/**
- * Crash-Rest aufräumen (v1.8.1): Branch ohne offenen PR (Lauf starb zwischen
- * createRef und createPr) → löschen, damit der PR-Pfad ihn frisch aufsetzt.
- * 404 = schon weg (idempotent).
- */
-async function deleteRef(repo: string, branch: string): Promise<void> {
-  const res = await ghFetch(
-    `/repos/${OWNER}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`,
-    { method: 'DELETE' }
-  );
-  if (!res.ok && res.status !== 404) {
-    throw new Error(`ref-delete ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  }
 }
 
 function lockfilePath(eco: string, fallback: string | null): string | null {
@@ -441,7 +294,9 @@ function applyBumps(
       // gepatchte Version statt Repos-Stil (^/~) — keine Range-Notation in
       // package.json, Fix-Deps werden wie pins-PRs exakt geschrieben.
       const target = patched;
-      if (old !== target) {
+      // Branch trägt bereits eine neuere exakte Version (Vortag) → behalten.
+      const newer = old && semver.valid(old) && semver.valid(target) && semver.gte(old, target);
+      if (old !== target && !newer) {
         dep[f.pkg] = target;
         bumped.push(`${f.pkg}: ${old ?? '?'} → ${target}`);
       }
@@ -467,29 +322,6 @@ function applyBumps(
     return { updatedPkg: null, bumped, overridesAdded };
   }
   return { updatedPkg: `${JSON.stringify(json, null, 2)}\n`, bumped, overridesAdded };
-}
-
-export async function putContent(
-  repo: string,
-  filePath: string,
-  branch: string,
-  blobSha: string,
-  content: string,
-  message: string
-): Promise<void> {
-  // ACHTUNG (Spec Gotcha 1): bei existierender Datei ist `sha` der Blob-SHA der
-  // Datei (aus contents-GET) — NICHT ein Commit-SHA. Content: base64 ohne Wraps.
-  const res = await ghFetch(
-    `/repos/${OWNER}/${repo}/contents/${filePath}?branch=${encodeURIComponent(branch)}`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({ message, content: b64(content), sha: blobSha, branch }),
-    }
-  );
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`contents-PUT ${filePath} ${res.status}: ${body.slice(0, 250)}`);
-  }
 }
 
 interface RegenResult {
@@ -596,6 +428,7 @@ export function bumpRequirementsTxt(
     const m = /^(\s*)([A-Za-z0-9._-]+)(\[[^\]]*\])?\s*(==|>=)\s*([A-Za-z0-9._*+!-]+)(.*)$/.exec(line);
     if (!m) continue;
     const [, indent, name, extras, op, oldVer] = m;
+    if (oldVer === patched) continue; // schon auf dem Branch angewandt
     if (oldVer && semver.valid(oldVer) && semver.valid(patched) && semver.lt(patched, oldVer)) {
       log(`Fix-PR (pip): ${f.pkg} ${patched} < gepinnt ${oldVer} — übersprungen.`);
       continue;

@@ -98,8 +98,8 @@ hb_mtime() { stat -c %Y "$REPORTS_DIR/.heartbeat" 2>/dev/null || echo 0; }
 # `Check failed: page_->ContainsLimit(...)` in einem V8-Worker-Thread, also
 # Heap-/GC-Interna). Solange der Lauf noch KEINEN Report geschrieben hat
 # (Heartbeat-mtime unverändert), wird er genau EINMAL wiederholt. Das ist
-# idempotent: Fix-/Pins-/Image-PRs werden über den Branch-Namen dedupliziert
-# (`cve-audit/*-<datum>` → findOpenPr → status 'exists', kein Duplikat).
+# idempotent: je Repo feste Update-Branches, bereits angewandte Updates
+# erzeugen keinen neuen Commit.
 RETRY_DELAY_SECONDS="${RETRY_DELAY_SECONDS:-5}"
 NATIVE_CRASH_CODES="133 134 139" # SIGTRAP (V8-CHECK/Fatal), SIGABRT, SIGSEGV
 

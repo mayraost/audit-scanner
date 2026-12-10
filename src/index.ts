@@ -58,6 +58,7 @@ import {
 } from './state.js';
 import { sendTelegramReport } from './telegram.js';
 import { pinningTest } from './pinning-test.js';
+import { updateBranchTest } from './update-branch-test.js';
 import { failureNotifyTest } from './failure-notify-test.js';
 import { notifyScanFailure, renderFailureMessage } from './failure-notify.js';
 import {
@@ -168,8 +169,8 @@ async function main(): Promise<void> {
       });
       log(
         `scan fertig: ${report.summary.scanned}/${report.summary.reposTotal} Repos gescannt, ` +
-          `${report.summary.findings} high/critical, ${report.summary.fixPrs} Fix-PRs ` +
-          `(+${report.summary.imagePrs} Image-PRs, +${report.summary.pinsPrs} Pins-PRs, ` +
+          `${report.summary.findings} high/critical, ${report.summary.highPrs} High-PRs ` +
+          `(+${report.summary.auditPrs} Audit-PRs, ` +
           `${report.summary.unpinned} unpinned deps), ${report.summary.apiCalls} API-Calls.`
       );
       return;
@@ -271,6 +272,11 @@ async function main(): Promise<void> {
       // Pins-PR-Qualität (v1.7.2): Fake-Registry/GitHub/Regen injiziert,
       // kein Netzwerk, kein PR, kein Telegram.
       process.exitCode = await pinningTest();
+      return;
+    }
+    case 'update-branch-test': {
+      // Feste Update-Branches (v1.9.0): In-Memory-GitHub, kein Netzwerk.
+      process.exitCode = await updateBranchTest();
       return;
     }
     case 'release-version-test': {
@@ -1178,9 +1184,8 @@ function imageVulnsTest(): number {  let ok = true;  const check = (label: strin
         scanned: 2,
         findings: 0,
         suppressed: 0,
-        fixPrs: 0,
-        imagePrs: 0,
-        pinsPrs: 0,
+        highPrs: 0,
+        auditPrs: 0,
         unpinned: 0,
         apiCalls: 0,
         reminders: 0,

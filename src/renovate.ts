@@ -7,7 +7,7 @@
 //    Config, abgeleitet aus UPDATE_MIN_AGE_DAYS = EINE Regelquelle) — der
 //    Scanner filtert NICHT nochmal nach Alter.
 // 3. Alle Renovate-Vorschläge landen im bestehenden Pins-PR
-//    (`cve-audit/pins-<date>`, siehe pinning.ts) — nie ein eigener PR.
+//    (`audit-updates`, siehe publish.ts) — nie ein eigener PR.
 //
 // Maschinenlesbarkeit (verifiziert gegen renovate@44.222.1):
 // - `--log-format=json` existiert NICHT; nur Env `LOG_FORMAT=json`

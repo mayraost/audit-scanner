@@ -27,13 +27,11 @@ import { promisify } from 'node:util';
 import semver from 'semver';
 
 import { OWNER, TRIVY_BIN, TRIVY_CACHE_DIR, log } from './config.js';
-import { b64, decodeB64, ghFetch, ghJson, ghJsonOrNull } from './github.js';
 import type { RepoInfo } from './inventory.js';
-import type { FixResult } from './fix-pr.js';
 import { imageDigest, imagePublishedAt } from './publish-dates.js';
 import { upstreamReleaseCheck } from './release-check.js';
 import { updateEligibility, type Eligibility } from './soaking.js';
-import { upsertEntry, type State } from './state.js';
+import { readFile, type ApplyResult, type FileDeps } from './update-branch.js';
 
 const execFileP = promisify(execFile);
 
@@ -955,142 +953,62 @@ function mkFinding(
   };
 }
 
-// ——————————————————————————————— Image-Fix-PR ———————————————————————————————
-
-function imageBranchName(date = new Date()): string {
-  return `cve-audit/images-${date.toISOString().slice(0, 10)}`;
-}
+// ——————————————————————————————— Image-Bumps ———————————————————————————————
 
 /**
- * Fix-PR für gepinnte, veraltete Image-Tags (immer-PR-Policy, ohne LLM).
- * `state` = geteiltes PR-Scann-State-Objekt (KEIN eigenes load/save — sonst
- * überschreibt runScan-EndsaveState den Eintrag: lost update).
+ * Tag-Bumps als Commits auf `branch` schreiben (ohne LLM). Der Branch kann vom
+ * Vortag schon einen Zwischenstand tragen (node:24.2 statt main-Stand 24.1) —
+ * solche vom Scanner eingeführten Refs werden mit hochgezogen.
  */
-export async function createImagePr(repo: RepoInfo, bumpPlan: ImageBumpPlan[], state: State): Promise<FixResult> {
-  if (bumpPlan.length === 0) return { status: 'skipped', note: 'keine Image-Bump-Kandidaten' };
-  // HARD GUARD: archivierte Repos bekommen nie Fix-PRs.
-  if (repo.archived) return { status: 'skipped', note: 'Repo archived — kein Image-PR (hard guard)' };
-
-  const branch = imageBranchName();
-  try {
-    const existing = await findOpenImagePr(repo.name, branch);
-    if (existing) return { status: 'exists', prUrl: existing.url, prNumber: existing.number, branch };
-
-    const ref = await ghJson<{ object: { sha: string } }>(
-      `/repos/${OWNER}/${repo.name}/git/ref/heads/${repo.defaultBranch}`
-    );
-    const created = await tryCreateRef(repo.name, branch, ref.object.sha);
-    if (created === 'ref-exists') {
-      const openNow = await findOpenImagePr(repo.name, branch);
-      if (openNow) return { status: 'exists', prUrl: openNow.url, prNumber: openNow.number, branch };
-      // Crash-Rest (v1.8.1): Branch ohne PR → neu aufsetzen, sonst bliebe der
-      // Image-PR für immer aus (Lauf starb zwischen createRef und createPr).
-      log(`Image-PR ${repo.name}: Branch ${branch} existiert ohne offenen PR — wird neu aufgesetzt.`);
-      await deleteRef(repo.name, branch);
-      if ((await tryCreateRef(repo.name, branch, ref.object.sha)) === 'ref-exists') {
-        return { status: 'failed', branch, note: `Branch ${branch} ließ sich nicht neu aufsetzen` };
-      }
+export async function applyImageBumps(
+  repo: RepoInfo,
+  branch: string,
+  bumpPlan: ImageBumpPlan[],
+  deps: FileDeps
+): Promise<ApplyResult> {
+  const changes: string[] = [];
+  const notes: string[] = [];
+  for (const planFile of bumpPlan) {
+    const file = await readFile(deps, repo.name, planFile.file, branch);
+    if (!file) {
+      notes.push(`${planFile.file} fehlt auf Branch — Image-Bump übersprungen`);
+      continue;
     }
-
-    const bumps: string[] = [];
-    let changed = false;
-    for (const planFile of bumpPlan) {
-      const file = await ghJsonOrNull<{ sha: string; content: string }>(
-        `/repos/${OWNER}/${repo.name}/contents/${planFile.file}?ref=${encodeURIComponent(branch)}`
-      );
-      if (!file) {
-        log(`Image-PR ${repo.name}: ${planFile.file} fehlt auf Branch — übersprungen.`);
-        continue;
+    const onDefault = (await readFile(deps, repo.name, planFile.file, repo.defaultBranch))?.text ?? '';
+    let updated = file.text;
+    const applied: string[] = [];
+    for (const b of planFile.bumps) {
+      const before = updated;
+      for (const from of [b.from, ...scannerRefs(updated, onDefault, b.to)]) {
+        updated = replaceTag(updated, from, b.to);
       }
-      const original = decodeB64(file.content);
-      let updated = original;
-      for (const b of planFile.bumps) updated = replaceTag(updated, b.from, b.to);
-      if (updated === original) {
-        log(`Image-PR ${repo.name}: ${planFile.file} unverändert (Refs nicht auffindbar) — übersprungen.`);
-        continue;
-      }
-      const res = await ghFetch(
-        `/repos/${OWNER}/${repo.name}/contents/${planFile.file}?branch=${encodeURIComponent(branch)}`,
-        {
-          method: 'PUT',
-          body: JSON.stringify({
-            message: `chore(cve-audit): pin docker image tags to exact versions`,
-            content: b64(updated),
-            sha: file.sha,
-            branch,
-          }),
-        }
-      );
-      if (!res.ok) throw new Error(`contents-PUT ${planFile.file} ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      changed = true;
-      for (const b of planFile.bumps) bumps.push(`${planFile.file}: ${b.from} → ${b.to}`);
+      if (updated !== before) applied.push(`${planFile.file}: ${b.from} → ${b.to}`);
     }
-
-    if (!changed) return { status: 'skipped', branch, note: 'keine anwendbaren Bumps' };
-
-    const pr = await ghJson<{ html_url: string; number: number }>(
-      `/repos/${OWNER}/${repo.name}/pulls`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          title: 'chore(cve-audit): pin docker image tags to exact versions',
-          head: branch,
-          base: repo.defaultBranch,
-          body: imagePrBody(repo.name, bumps),
-        }),
-      }
-    );
-    // State-Eintrag analog zu CVE-Fix-PRs (kind 'image' → kein CVE-Reminder)
-    upsertEntry(state, repo.name, {
+    if (updated === file.text) continue;
+    await deps.contentsPut(
+      repo.name,
+      planFile.file,
       branch,
-      prUrl: pr.html_url,
-      prNumber: pr.number,
-      ghsaIds: [],
-      createdAt: new Date().toISOString(),
-      lastSeen: new Date().toISOString(),
-      findings: [],
-      kind: 'image',
-    });
-    log(`${repo.name}: Image-PR #${pr.number} im State erfasst.`);
-    return { status: 'created', prUrl: pr.html_url, prNumber: pr.number, branch, bumped: bumps };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    log(`WARN: Image-PR für ${repo.name} fehlgeschlagen: ${msg}`);
-    return { status: 'failed', branch, note: msg.slice(0, 300) };
+      file.sha,
+      updated,
+      'chore(cve-audit): pin docker image tags to exact versions'
+    );
+    changes.push(...applied);
   }
+  return { changes, notes, body: changes.length > 0 ? imagePrBody(repo.name, changes) : undefined };
 }
 
-async function findOpenImagePr(repo: string, branch: string): Promise<{ url: string; number: number } | null> {
-  const prs = await ghJsonOrNull<Array<{ html_url: string; number: number }>>(
-    `/repos/${OWNER}/${repo}/pulls?state=open&head=${OWNER}:${encodeURIComponent(branch)}`
-  );
-  return prs && prs.length > 0 ? { url: prs[0]!.html_url, number: prs[0]!.number } : null;
-}
-
-async function tryCreateRef(repo: string, branch: string, sha: string): Promise<'created' | 'ref-exists'> {
-  const res = await ghFetch(`/repos/${OWNER}/${repo}/git/refs`, {
-    method: 'POST',
-    body: JSON.stringify({ ref: `refs/heads/${branch}`, sha }),
-  });
-  if (res.ok) return 'created';
-  const body = await res.text();
-  if (res.status === 422 && /exists/i.test(body)) return 'ref-exists';
-  throw new Error(`ref-create ${res.status}: ${body.slice(0, 200)}`);
-}
-
-/**
- * Crash-Rest aufräumen (v1.8.1): Branch ohne offenen PR (Lauf starb zwischen
- * createRef und createPr) → löschen, damit der PR-Pfad ihn frisch aufsetzt.
- * 404 = schon weg (idempotent).
- */
-async function deleteRef(repo: string, branch: string): Promise<void> {
-  const res = await ghFetch(
-    `/repos/${OWNER}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`,
-    { method: 'DELETE' }
-  );
-  if (!res.ok && res.status !== 404) {
-    throw new Error(`ref-delete ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  }
+/** Ältere Refs derselben Linie wie `to`, die NICHT aus dem Default-Branch stammen. */
+function scannerRefs(content: string, onDefault: string, to: string): string[] {
+  const { base, tag } = splitRef(to);
+  if (!tag) return [];
+  const esc = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?<![A-Za-z0-9._/-])${esc}:([A-Za-z0-9._-]+)`, 'g');
+  const refs = (text: string): string[] => [...text.matchAll(re)].map((m) => m[1]!);
+  const known = new Set(refs(onDefault));
+  return refs(content)
+    .filter((old) => !known.has(old) && strictlyNewer(old, tag) && newestSameMajorTag(old, [tag]) === tag)
+    .map((old) => `${base}:${old}`);
 }
 
 /**
