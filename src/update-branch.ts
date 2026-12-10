@@ -91,8 +91,17 @@ export interface UpdatePlan {
 
 export function defaultFileDeps(): FileDeps {
   return {
-    contentsGet: (repo, filePath, ref) =>
-      ghJsonOrNull<GhFile>(`/repos/${OWNER}/${repo}/contents/${filePath}?ref=${encodeURIComponent(ref)}`),
+    contentsGet: async (repo, filePath, ref) => {
+      const file = await ghJsonOrNull<GhFile & { encoding?: string }>(
+        `/repos/${OWNER}/${repo}/contents/${filePath}?ref=${encodeURIComponent(ref)}`
+      );
+      // Über 1 MB liefert die Contents-API leeren Inhalt (encoding "none") —
+      // ein Lockfile-Regen auf "" würde alle Versionen neu auflösen.
+      if (file?.encoding !== 'none') return file;
+      const blob = await ghJsonOrNull<{ content: string }>(`/repos/${OWNER}/${repo}/git/blobs/${file.sha}`);
+      if (!blob) throw new Error(`Blob zu ${filePath} nicht lesbar`);
+      return { sha: file.sha, content: blob.content };
+    },
     contentsPut: async (repo, filePath, branch, blobSha, content, message) => {
       const res = await ghFetch(`/repos/${OWNER}/${repo}/contents/${filePath}`, {
         method: 'PUT',

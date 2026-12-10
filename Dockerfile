@@ -26,6 +26,7 @@ FROM node:26.13.1-alpine3.24 AS runner
 ENV NODE_ENV=production
 ENV TZ=Europe/Berlin
 ENV TRIVY_CACHE_DIR=/app/.cache/trivy
+ENV COREPACK_HOME=/app/.cache/corepack
 COPY --from=aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 /usr/local/bin/trivy /usr/local/bin/trivy
 # TZ=Europe/Berlin: Busybox-crond löst Zeitzonen via zoneinfo auf → tzdata nötig
 # git: Renovate (`--platform=local`) arbeitet auf einem echten Checkout (v1.7.0)
@@ -33,6 +34,8 @@ RUN apk add --no-cache tzdata git
 # Renovate-CLI (v1.7.0): SEPARAT gepinnt, NICHT in package.json — AGPL-3.0-only
 # und ~124 transitive Deps würden unsere eigene Pins-Policy sprengen. Läuft
 # ausschliesslich als Analyse (`--dry-run=lookup`); PRs macht der Scanner.
+# corepack: seit Node 25 nicht mehr im Image, nötig für den pnpm-Lockfile-Regen.
+RUN npm i -g corepack@0.37.0
 RUN npm i -g renovate@44.222.1 \
   && ln -sf "$(npm root -g)/renovate/dist/renovate.js" /usr/local/bin/renovate
 WORKDIR /app
@@ -40,7 +43,7 @@ COPY --from=build /app/dist ./dist
 COPY --from=deps-prod /app/node_modules ./node_modules
 COPY bin ./bin
 # reports/logs/cache/crontabs müssen node gehören (Volumes mounten auf dieselben Pfade)
-RUN mkdir -p /app/reports /app/logs /app/.cache/trivy /app/crontabs /app/tmp \
+RUN mkdir -p /app/reports /app/logs /app/.cache/trivy /app/.cache/corepack /app/crontabs /app/tmp \
   && chown -R node:node /app
 # KEIN `USER node`: busybox crond MUSS als root laufen — es lädt Crontab-Files nur
 # bei st_uid==0 (crond.c:440, DAEMON_UID) und demoted Jobs selbst via setuid auf
