@@ -1,7 +1,7 @@
 // Selbsttest Pins-Qualität (v1.7.2) — OFFLINE: keine Registry, kein GitHub,
 // kein Lockfile- Subprozess. Alle Außenkontakte (npm-Packument, GitHub
 // contents GET/PUT, Lockfile-Regen, PR-Erzeugung) laufen über injizierte Fakes
-// (`PIN_DEPS`), die Produktions-Pfade sind identisch (createPinsPr/peerGate).
+// (`PIN_DEPS`), die Produktions-Pfade sind identisch (applyPins/syncUpdatePr/peerGate).
 //
 // Regressionen (belegt im CVE-Audit-Lauf 2026-11-07):
 // - D1 `[skip ci]`: Commit-Marker ließ Coolify den Deploy still überspringen
@@ -24,10 +24,11 @@ import path from 'node:path';
 
 import semver from 'semver';
 
-import type { PinDeps, PinFinding, GhFile } from './pinning.js';
+import type { PinDeps, PinFinding } from './pinning.js';
+import type { GhFile } from './update-branch.js';
 import {
   collectPinning,
-  createPinsPr,
+  applyPins,
   effectiveVersion,
   peerConflictLabel,
   peerGate,
@@ -37,7 +38,7 @@ import {
 import { isBelievable, registryTagCandidates, type ManifestProbe } from './release-check.js';
 import { splitRef } from './image-scan.js';
 import type { RepoInfo } from './inventory.js';
-import type { State } from './state.js';
+import { AUDIT_BRANCH, syncUpdatePr, type BranchDeps } from './update-branch.js';
 
 /** Registry-Fixture: pkg → { latest, versions: {ver: peerDeps} }. */
 interface FakePkg {
@@ -88,7 +89,6 @@ export function fakeDeps(
 ): PinDeps {
   const files = { ...(f.files ?? {}) };
   const reg = f.registry ?? {};
-  let refExistsSeen = false;
   const packument = (pkg: string) => {
     const p = reg[pkg];
     if (!p) return Promise.resolve(null);
@@ -123,25 +123,6 @@ export function fakeDeps(
         ? { changed: false, note: r.note ?? 'simulierter Regen-Fehler' }
         : { changed: r.content !== lockContent, content: r.content };
     },
-    createPr: async (_repo, o) => {
-      if (f.pr === 'fail') throw new Error('simulierter PR-Fehler');
-      rec.prBodies.push(o.body);
-      rec.prDrafts.push(o.draft);
-      return { number: 42, url: 'https://github.com/mayraost/demo-repo/pull/42' };
-    },
-    createRef: async () => {
-      // Crash-Rest-Simulation: genau der erste Aufruf findet den Branch vor.
-      if (f.refExists && !refExistsSeen) {
-        refExistsSeen = true;
-        return 'ref-exists';
-      }
-      return 'created';
-    },
-    deleteRef: async (_repo, branch) => {
-      rec.deletedRefs.push(branch);
-    },
-    headSha: async () => 'deadbeef',
-    findOpenPr: async () => null,
   };
 }
 
@@ -158,15 +139,52 @@ function finding(pkg: string, current: string, latest: string, extra: Partial<Pi
   };
 }
 
+/** GitHub-Branch/PR-Fake: genau ein Branch, PR-Body/Draft werden mitgeschnitten. */
+function fakeBranchDeps(f: PinTestFakes, rec: PinTestRecorder): BranchDeps {
+  let exists = f.refExists ?? false;
+  return {
+    findOpenPr: async () => null,
+    branchSha: async (_repo, branch) => (branch === 'main' || exists ? 'deadbeef' : null),
+    createRef: async () => {
+      if (exists) return 'ref-exists';
+      exists = true;
+      return 'created';
+    },
+    deleteRef: async (_repo, branch) => {
+      // Nur den Crash-Rest zählen, nicht das Aufräumen eines leeren Branches.
+      if (f.refExists && rec.puts.length === 0) rec.deletedRefs.push(branch);
+      exists = false;
+    },
+    mergeBase: async () => 'up-to-date',
+    aheadCommits: async () => ['chore(cve-audit): pin'],
+    mergedHeadSha: async () => null,
+    resetTreeTo: async () => {},
+    createPr: async (_repo, o) => {
+      if (f.pr === 'fail') throw new Error('simulierter PR-Fehler');
+      rec.prBodies.push(o.body);
+      rec.prDrafts.push(o.draft);
+      return { number: 42, url: 'https://github.com/mayraost/demo-repo/pull/42' };
+    },
+    updatePrBody: async () => {},
+    closePr: async () => {},
+    listOpenPrs: async () => [],
+  };
+}
+
 /**
  * Kompletter Pins-PR-Durchlauf ohne Netz: `collectPinning` wird nicht
  * gebraucht (Scan läuft im tmp-Checkout) — die Peer-Gate-Bewertung ist hier
  * explizit vorab gesetzt, damit der PR-Pfad isoliert testbar bleibt.
  */
-async function runPr(f: PinTestFakes, findings: PinFinding[]): Promise<{ rec: PinTestRecorder; result: Awaited<ReturnType<typeof createPinsPr>> }> {
+async function runPr(f: PinTestFakes, findings: PinFinding[]): Promise<{ rec: PinTestRecorder; result: Awaited<ReturnType<typeof syncUpdatePr>> }> {
   const rec: PinTestRecorder = { puts: [], prBodies: [], prDrafts: [], deletedRefs: [] };
-  const state: State = { prs: {} };
-  const result = await createPinsPr(REPO, findings, state, fakeDeps(f, rec));
+  const deps = fakeDeps(f, rec);
+  const result = await syncUpdatePr(
+    REPO,
+    AUDIT_BRANCH,
+    { title: 'pins', apply: () => applyPins(REPO, AUDIT_BRANCH, findings, deps) },
+    fakeBranchDeps(f, rec)
+  );
   return { rec, result };
 }
 

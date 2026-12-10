@@ -50,15 +50,32 @@ keine Ports, keine Domain, reiner Batch-Job.
 
 ## Übersicht der PR-Kinds
 
-Sobald `ENABLE_FIX_PRS=1` gesetzt ist, legt der Scanner bis zu drei PR-Arten
-je Repo und Tag an. Allerdings in getrennten Branches — und mit unterschiedlichem
-Reminder-Verhalten (CVE/Pins werden täglich erinnert, Images bewusst nicht).
+Sobald `ENABLE_FIX_PRS=1` gesetzt ist, pflegt der Scanner je Repo **höchstens
+zwei feste Branches** mit je einem offenen PR (seit v1.9.0):
 
-| Kind | Branch-Pattern | Auslöser | Reminder-Verhalten |
-| --- | --- | --- | --- |
-| `cve` | `cve-audit/fixes-<YYYY-MM-DD>` | fixbares trivy/GHSA-Finding (npm/pip, first_patched vorhanden) | tägliche Telegram-Erinnerung (Tag-Counter), State-Dedupe |
-| `image` | `cve-audit/images-<YYYY-MM-DD>` | exakt gepinnter Tag mit neuerer Version im selben Major **oder** floating Major-Tag (Pinning-PR) | kein CVE-Reminder — Image-PRs gelten als kurzlebig, State-Eintrag hat `kind: "image"`, taucht nie in der Reminder-Sektion auf |
-| `pins` | `cve-audit/pins-<YYYY-MM-DD>` | floating npm-Specifier in `dependencies`/`devDependencies` **oder** Beta-Kanal-Update (`beta → beta`, `beta → stable`) — EIN PR je Repo mit allen Manifests | tägliche Telegram-Erinnerung, State-Eintrag `kind: "pins"` |
+| Branch | Inhalt | Reminder-Verhalten |
+| --- | --- | --- |
+| `high-audit-updates` | High/Critical: CVE-Bumps (npm/pip) und Image-Bumps für Images mit High/Critical-CVEs — für den schnellen Merge | tägliche Telegram-Erinnerung (Tag-Counter), State-Dedupe |
+| `audit-updates` | alles andere: Pins floating npm-Specifier, Beta-Kanal-Updates, Image-Updates ohne High/Critical | tägliche Erinnerung, sobald Pins enthalten sind; reine Image-Updates ohne Reminder |
+
+**Täglicher Ablauf je Branch:**
+
+1. PR offen → Default-Branch in den Branch mergen, neue Updates als Commits
+   obendrauf, PR-Body um einen Abschnitt `### Update <datum>` ergänzen. Ohne
+   Neues entsteht kein Commit. Versionen werden nie zurückgestuft.
+2. Merge-Konflikt → trägt der Branch nur Scanner-Commits
+   (`chore(cve-audit): …`), wird der Stand per Merge-Commit auf dem
+   Default-Branch neu aufgebaut (kein Force-Push, PR bleibt). Bei fremden
+   Commits bleibt alles unangetastet, Telegram meldet den Konflikt.
+3. Kein offener PR → Branch frisch vom Default-Branch, neuer PR. Ein
+   vorhandener Branch wird nur verworfen, wenn er gemergt ist oder nur
+   Scanner-Commits trägt.
+
+Datierte PRs aus Versionen bis 1.8.x (`cve-audit/*-<datum>`) schließt der
+Scanner samt Branch, sobald der Ersatz-PR offen ist (nicht bei fremden Commits).
+
+**Grenze:** Mergt Git `main` konfliktfrei, werden Lockfiles dabei nur textuell
+zusammengeführt — CI vor dem Merge abwarten.
 
 ## Wie es funktioniert
 
@@ -108,8 +125,8 @@ Pipeline je Nachtlauf (bzw. manueller Trigger):
 
 ## Fix-PR-Details je Ökosystem
 
-Fix-PRs laufen REST-only (kein `git clone`): Branch ab Default-Branch-Head,
-Manifest per `GET→PUT /contents` (BLOB-SHA), PR via `POST /pulls`. Der
+Fix-PRs laufen REST-only (kein `git clone`): Commits auf den festen Branch per
+`GET→PUT /contents` (BLOB-SHA), PR via `POST /pulls`. Der
 Manifest-Ort stammt aus dem Trivy-Evidenzpfad je Finding (auch mehrere
 Manifests pro Repo möglich).
 
@@ -192,8 +209,8 @@ Je Repo dedupliziert (Ref über alle Files gemerged), dann:
    fällt der Report auf `exaktPin` bzw. `—` zurück).
 3. **Fix-PR-Policy (v1.5.0)**:
    - **Exakte Tags** (`x.y.z`, z. B. `aquasec/trivy:0.76.1`) mit verfügbarer
-     streng neuerer Version im selben Major → Tag-Bump-PR
-     (`cve-audit/images-<date>`), `contents`-PUT je Quelldatei.
+     streng neuerer Version im selben Major → Tag-Bump
+     (`high-audit-updates` bei High/Critical, sonst `audit-updates`), `contents`-PUT je Quelldatei.
    - **Floating Major-Tags** (z. B. `node:24-alpine`) → **Pinning-PR**:
      floating → neuester exakter Tag im selben Major mit Variant-Fallback
      (`node:24-alpine` → `node:24.22.2-alpine3.24`).
@@ -297,7 +314,7 @@ gescanntem Repo:
 3. **npm-Latest-Lookup**: `registry.npmjs.org/<pkg>` → `dist-tags.latest`,
    Cache pro Paket (wenige Lookups je Run).
 4. **Pins-PR** (deterministisch, kein LLM): ALLE floating deps eines Repos in
-   **einem PR** (`cve-audit/pins-<date>`), alle package.json-Manifests des
+   **einem PR** (`audit-updates`), alle package.json-Manifests des
    Repos in derselben Branch. Bump auf exakte latest-Version, Downgrade-Guard
    analog CVE-Fix. **Beta-Kanal (seit v1.8.0):** Pakete, die bereits auf
    `-beta`/`-rc` stehen, werden im selben Kanal gebumpt (`beta → beta`) oder
@@ -398,9 +415,9 @@ Renovate schon.
 | Updates finden | ✅ `--dry-run=lookup` | ✅ floating Specs |
 | Soaking (3 Tage) | ✅ `minimumReleaseAge` aus `UPDATE_MIN_AGE_DAYS` | ✅ eigene Logik |
 | PR anlegen | ❌ **nie** (`prCreation: never`) | ✅ **allein** |
-| Bündelung | — | ✅ ein PR je Repo/Tag |
+| Bündelung | — | ✅ im festen Branch `audit-updates` |
 
-Es gibt also **einen** PR-Kanal (`cve-audit/pins-<datum>`), keine parallelen
+Es gibt also **einen** PR-Kanal (`audit-updates`), keine parallelen
 Renovate-Branches. Major-/Breaking-Updates erscheinen nur im Report (`Src:
 rnv (major)`) und werden **nie** automatisch gebumpt.
 
@@ -497,7 +514,7 @@ Lokal ohne Docker braucht ein voller `scan` zusätzlich `trivy` im PATH.
 | `WORK_DIR` / `REPORTS_DIR` | nein | `/app` / `<WORK_DIR>/reports` | Pfad-Konventionen (Container-Setup); Report-Unterverzeichnisse je Tag. |
 | `UPDATE_MIN_AGE_DAYS` | nein | `3` | **Soaking** (v1.6.0): Ein Update wird erst angeboten/gepinnt, wenn die Zielversion so viele **Tage** alt ist (Schutz gegen Package-Poisoning). `0` = aus. Alternative **nur** bei belegtem HIGH/CRITICAL-CVE-Fix. |
 | `SHOW_EXOTIC_PRERELEASES` | nein | `0` | `1` = Nightly/Canary/Dev/Insiders-Kandidaten zusätzlich im Report zeigen (Default aus, Rauschkontrolle). |
-| `ENABLE_RENOVATE` | nein | `0` | `1` = Renovate-CLI als **Analyse-Quelle** mitlaufen lassen. Renovate legt **nie** eigene PRs an; seine Vorschläge landen gebündelt im `cve-audit/pins-<datum>`-PR. |
+| `ENABLE_RENOVATE` | nein | `0` | `1` = Renovate-CLI als **Analyse-Quelle** mitlaufen lassen. Renovate legt **nie** eigene PRs an; seine Vorschläge landen gebündelt im `audit-updates`-PR. |
 | `RENOVATE_BIN` | nein | `renovate` | Pfad zum Renovate-Binary (im Image global installiert, exakt gepinnt). |
 | `RENOVATE_TIMEOUT_MS` | nein | `120000` | Timeout je Repo für den Renovate-Lauf (`--dry-run=lookup`). Timeout/Exit≠0 ⇒ Repo ohne Renovate-Vorschläge, Pinning-Scan läuft weiter. |
 | `NODE_OPTIONS` | nein | `--report-on-signal --report-signal=SIGSEGV --report-on-fatalerror --report-directory=/app/logs` | **Crash-Diagnose** (v1.7.7, erweitert v1.8.1): Node schreibt bei SIGSEGV (und seit v1.8.1 auch bei V8-Fatal/OOM) einen Diagnose-Report nach `/app/logs/report.<datum>.<pid>.<seq>.json` (header.event, JS-Heap, native Frames, Env, libuv-Handles). Nur `--report-on-signal` ohne `--report-signal` installiert **keinen** Handler — der Report bleibt dann aus. Leer setzen (`NODE_OPTIONS=`) schaltet die Diagnose ab. |
@@ -600,8 +617,8 @@ Wrapper reagiert darauf:
 
 - rc `133`/`134`/`139` **und** Heartbeat unverändert (Lauf starb vor dem
   Report) → genau **eine** Wiederholung (`RETRY_DELAY_SECONDS`, Default 5 s).
-  Idempotent, weil Fix-/Pins-/Image-PRs über den Branch-Namen dedupliziert
-  werden (`cve-audit/*-<datum>` → `findOpenPr` → `status 'exists'`).
+  Idempotent, weil je Repo feste Branches genutzt werden und bereits
+  angewandte Updates keinen neuen Commit erzeugen.
 - Heartbeat schon frisch getoucht (Crash **nach** dem Report) → **keine**
   Wiederholung, sonst gäbe es ein Doppel-Telegram.
 - Scheitert auch die Wiederholung, geht der Alarm mit `--reason`
@@ -612,14 +629,9 @@ Wrapper reagiert darauf:
 - Jeder Lauf loggt `Speicher: RSS-Peak ≈ … MB` (plus Warnung ab 1 GB) — die
   Zeile zeigt beim nächsten Crash, ob Speicherdruck im Spiel war.
 
-**Crash-Rest-Aufräumen (v1.8.1):** Stirbt der Lauf zwischen `createRef` und
-`createPr`, bleibt ein `cve-audit/*-<datum>`-Branch **ohne PR** zurück (genau
-das passierte am 18.11.2026 in 4 Repos). Beim nächsten Lauf wäre `changed`
-false — die Pins stehen ja schon auf dem Branch — und der PR entstünde nie.
-Pins-, Fix- und Image-PR-Pfad löschen einen solchen Branch deshalb und setzen
-ihn frisch vom aktuellen Base-Head auf; die Pins werden deterministisch neu
-angewendet. Ein `deleteRef`-Fehler (≠ 404) meldet den PR als `failed`, statt
-still zu überspringen.
+**Crash-Rest-Aufräumen:** Stirbt der Lauf zwischen `createRef` und
+`createPr`, bleibt ein Update-Branch **ohne PR** zurück. Der nächste Lauf setzt
+ihn frisch vom Default-Branch auf, wenn er nur Scanner-Commits trägt.
 
 Status/Log nach dem Lauf:
 
@@ -695,6 +707,7 @@ Kompakte Release-Historie (git history; Version in package.json):
 | v1.8.0 | Beta-Kanal-PRs: Pakete bereits im Beta/RC-Kanal werden im Pins-PR gebumpt (`beta → beta` / `beta → stable`), nie `stable → beta`; Soaking gilt auch für Beta-Ziele |
 | v1.8.1 | Crash-Resilienz: Wrapper wiederholt native V8-Abbrüche (rc 133/134/139) genau einmal, solange kein Report geschrieben wurde; `--report-on-fatalerror`; RSS-Peak im Log; Alarm-Hinweis 26 h statt 48 h; Branch-ohne-PR-Crash-Rest wird neu aufgesetzt (Pins/Fix/Image) |
 | v1.8.2 | Image-Scan-Fixes: Digest-Pins (`tag@sha256:…`) werden wieder getrackt (Tag-Freshness + Tag-Mutation + CVE-Scan, weiter kein Auto-PR) statt übersprungen; „Release ohne Image" ist an die belastbare Registry-Probe gebunden (`upstreamReleaseWithoutImage`, HTTP-2xx = vorhanden, Retry bei transienten Fehlern) — behebt den täglichen trivy-False-Positive |
+| v1.9.0 | Feste Update-Branches `high-audit-updates` (High/Critical) und `audit-updates` statt datierter Branches: täglich Default-Branch reinmergen, Updates anhängen, `update-branch-test` |
 
 ## Tests & Sicherheit
 

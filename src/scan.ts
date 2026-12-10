@@ -22,10 +22,12 @@ import {
 import { ghBinary, ghStats } from './github.js';
 import { fetchAdvisories, GH_ECOSYSTEM, type AdvisoryHit } from './advisories.js';
 import { loadInventory, MANIFEST_MAP, type Ecosystem, type RepoInfo } from './inventory.js';
-import { createFixPr, type FixFinding, type FixResult } from './fix-pr.js';
-import { createImagePr, scanRepoImages, type ImageFinding } from './image-scan.js';
+import type { FixFinding } from './fix-pr.js';
+import { scanRepoImages, type ImageBumpPlan, type ImageFinding } from './image-scan.js';
+import { publishUpdates } from './publish.js';
+import type { FixResult } from './update-branch.js';
 import { openDigestSession } from './digest-cache.js';
-import { collectPinning, createPinsPr, type PinFinding } from './pinning.js';
+import { collectPinning, type PinFinding } from './pinning.js';
 import {
   ageDays,
   entriesForRepo,
@@ -35,7 +37,6 @@ import {
   markImageVulnsReported,
   reconcileRepo,
   saveState,
-  upsertEntry,
   type State,
   type StateFinding,
 } from './state.js';
@@ -80,13 +81,14 @@ export interface RepoResult {
   note?: string;
   trivyIds?: number; // high/critical-rohfunde aus trivy
   findings: PackageFinding[];
-  fixPr?: FixResult;
+  /** PR `high-audit-updates` (High/Critical, Quick-Merge). */
+  highPr?: FixResult;
   /** Image-Scan (Dockerfile/compose): Refs, vulns, Freshness (v1.4.0). */
   images?: ImageFinding[];
-  imagePr?: FixResult;
   /** Pinning-Scan (v1.5.0): floating npm-specs je package.json (kein CVE). */
   pins?: PinFinding[];
-  pinsPr?: FixResult;
+  /** PR `audit-updates` (Pins + Image-Updates ohne High/Critical). */
+  auditPr?: FixResult;
 }
 
 export interface ReminderInfo {
@@ -170,9 +172,8 @@ export interface Report {
     scanned: number;
     findings: number;
     suppressed: number; // LLM-suppressed (decision suppress + conf >= 0.75)
-    fixPrs: number;
-    imagePrs: number; // Image-Tag-Pin-PRs (v1.4.0, Floating-Pin-Enforcement)
-    pinsPrs: number; // npm-Pins-PRs (v1.5.0, package.json exact-pin Enforcement)
+    highPrs: number; // neu angelegte high-audit-updates-PRs
+    auditPrs: number; // neu angelegte audit-updates-PRs
     unpinned: number; // alle observed floatingSpecifier (deps+dev+optional+peer)
     apiCalls: number;
     reminders: number; // offene Fix-PRs (Reminder-Sektion)
@@ -313,33 +314,37 @@ export async function runScan(opts: {
         const repoDir = await downloadTarball(scanTmp, repo);
         const trivyReport = await runTrivy(repo.name, repoDir, scanTmp);
         const nums = collectFindings(trivyReport);
-        results.push(
-          await finalizeRepoResult(res, nums, repo, opts.fixPrs, repoDir, state)
-        );
+        const { result, fixes } = await finalizeRepoResult(res, nums, repo, opts.fixPrs, repoDir, state);
+        results.push(result);
+        let imagePlan: ImageBumpPlan[] = [];
+        let pins: PinFinding[] = [];
         // Image-Scan (v1.4.0): Dockerfiles/compose parsen → trivy image (ohne
-        // daemon) + Freshness; optional Image-Tag-Bump-PR (nur pinned, immer-PR).
+        // daemon) + Freshness.
         try {
           const img = await scanRepoImages(repo, repoDir, scanTmp, trivyAvailable, digestSession);
           res.images = img.findings;
-          if (opts.fixPrs && img.bumpPlan.length > 0) {
-            res.imagePr = await createImagePr(repo, img.bumpPlan, state);
-          }
+          imagePlan = img.bumpPlan;
         } catch (ierr) {
           const imsg = ierr instanceof Error ? ierr.message : String(ierr);
           log(`WARN: Image-Scan für ${repo.name} fehlgeschlagen: ${imsg}`);
         }
-        // Pinning-Scan (v1.5.0): package.json-Specifier exakt? Floating-DEPS
-        // (deps/devDeps) → Pins-PR (alle Manifests, EIN PR). optional/peer nur
-        // report-only. KEIN LLM (deterministisch, keine Triage).
+        // Pinning-Scan (v1.5.0): package.json-Specifier exakt? KEIN LLM.
         try {
           const pin = await collectPinning(repo, repoDir);
           res.pins = pin.findings;
-          if (opts.fixPrs && pin.fixable.length > 0) {
-            res.pinsPr = await createPinsPr(repo, pin.fixable, state);
-          }
+          pins = pin.fixable;
         } catch (perr) {
           const pmsg = perr instanceof Error ? perr.message : String(perr);
           log(`WARN: Pinning-Scan für ${repo.name} fehlgeschlagen: ${pmsg}`);
+        }
+        // Immer aufrufen: offene Update-PRs bekommen täglich den Default-Branch.
+        if (opts.fixPrs) {
+          const vulnerableImages = new Set(
+            (res.images ?? []).filter((i) => i.vulns.high + i.vulns.critical > 0).map((i) => i.image)
+          );
+          const published = await publishUpdates(repo, { fixes, imagePlan, vulnerableImages, pins }, state);
+          result.highPr = published.highPr;
+          result.auditPr = published.auditPr;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -367,9 +372,8 @@ export async function runScan(opts: {
       scanned: results.filter((r) => r.status === 'scanned').length,
       findings: results.reduce((n, r) => n + r.findings.length, 0),
       suppressed: results.reduce((n, r) => n + r.findings.filter(isSuppressed).length, 0),
-      fixPrs: results.filter((r) => r.fixPr?.status === 'created').length,
-      imagePrs: results.filter((r) => r.imagePr?.status === 'created').length,
-      pinsPrs: results.filter((r) => r.pinsPr?.status === 'created').length,
+      highPrs: results.filter((r) => r.highPr?.status === 'created').length,
+      auditPrs: results.filter((r) => r.auditPr?.status === 'created').length,
       unpinned: results.reduce((n, r) => n + (r.pins?.length ?? 0), 0),
       renovateUpdates: results.reduce(
         (n, r) => n + (r.pins?.filter((p) => p.source === 'renovate').length ?? 0),
@@ -489,7 +493,8 @@ async function finalizeRepoResult(
   fixPrsEnabledFlag: boolean,
   repoDir: string,
   state: State
-): Promise<RepoResult> {
+): Promise<{ result: RepoResult; fixes: FixFinding[] }> {
+  const fixFindings: FixFinding[] = [];
   res.trivyIds = raw.length;
   res.status = 'scanned';
 
@@ -541,26 +546,9 @@ async function finalizeRepoResult(
   if (res.findings.length > 0 && llmEnabled()) await applyTriage(res);
 
   if (fixPrsEnabledFlag) {
-    // PR-Dedupe (State): Findings, für die bereits ein offener Fix-PR existiert,
-    // gelten nicht als "neu" — sie erscheinen nur in der Reminder-Sektion (Acknowledged).
-    // Suppressed Findings bleiben weiterhin in der suppressed-Sektion (bewusst verworfen).
-    if (entriesForRepo(state, res.name).length > 0) {
-      const before = res.findings.length;
-      res.findings = res.findings.filter(
-        (f) =>
-          isSuppressed(f) ||
-          !isKnownFinding(state, res.name, f.pkg, f.advisory?.ghsa ?? null)
-      );
-      const deduped = before - res.findings.length;
-      if (deduped > 0) {
-        log(`${res.name}: ${deduped} Finding(s) bereits durch offenen Fix-PR abgedeckt — nur Reminder.`);
-      }
-    }
-
-    // Fix-PR: pro (Package + Evidenz-Manifest) verwertbare Fix-Version (first_patched)
-    // zusammenfassen; LLM-suppressed Findings (suppress + conf >= 0.75) → aus PR ausgenommen.
-    // Gruppierung über manifestPath: gleiche Paketnamen in unterschiedlichen Manifests
-    // (z. B. pip `mcp` + npm-Paket) werden getrennt behandelt.
+    // Fix-Liste aus ALLEN aktuellen Findings (auch bereits gemeldeten): der
+    // Update-Branch muss nach einem Neuaufbau vollständig sein. Pro (Package +
+    // Evidenz-Manifest) die höchste first_patched; LLM-suppressed raus.
     const findings = new Map<string, FixFinding>();
     for (const f of res.findings) {
       if (isSuppressed(f)) continue;
@@ -588,59 +576,23 @@ async function finalizeRepoResult(
         });
       }
     }
-    if (findings.size > 0 && (res.trivyIds ?? 0) > 0) {
-      const fixFindings = [...findings.values()];
-      res.fixPr = await createFixPr(repo, fixFindings);
-      recordFixPrInState(state, res.name, res.fixPr, fixFindings);
+    if ((res.trivyIds ?? 0) > 0) fixFindings.push(...findings.values());
+
+    // PR-Dedupe (State): Findings mit offenem PR gelten nicht als "neu" — sie
+    // erscheinen nur in der Reminder-Sektion. Suppressed bleiben sichtbar.
+    if (entriesForRepo(state, res.name).length > 0) {
+      const before = res.findings.length;
+      res.findings = res.findings.filter(
+        (f) => isSuppressed(f) || !isKnownFinding(state, res.name, f.pkg, f.advisory?.ghsa ?? null)
+      );
+      const deduped = before - res.findings.length;
+      if (deduped > 0) {
+        log(`${res.name}: ${deduped} Finding(s) bereits durch offenen Fix-PR abgedeckt — nur Reminder.`);
+      }
     }
   }
 
-  return res;
-}
-
-/**
- * Fix-PR-Ergebnis in state.json verbuchen:
- * - 'created': neuer State-Eintrag (Phasen-Branch, prUrl/prNumber, Findings).
- * - 'exists': PR war offen aber (noch) nicht im State (z. B. nach corrupt-Reset)
- *   → Rebuild-from-GitHub: Eintrag nachbilden.
- */
-function recordFixPrInState(
-  state: State,
-  repo: string,
-  fixPr: FixResult,
-  findings: FixFinding[]
-): void {
-  if (!fixPr.prUrl || fixPr.prNumber === undefined || !fixPr.branch) return;
-  if (fixPr.status !== 'created' && fixPr.status !== 'exists') return;
-
-  const now = new Date().toISOString();
-  const stateFindings: StateFinding[] = [];
-  const ghsaIds: string[] = [];
-  for (const f of findings) {
-    if (f.ghsas.length === 0) {
-      stateFindings.push({ package: f.pkg, version: f.version, severity: f.severity, ghsaId: null });
-    }
-    for (const ghsa of f.ghsas) {
-      ghsaIds.push(ghsa);
-      stateFindings.push({ package: f.pkg, version: f.version, severity: f.severity, ghsaId: ghsa });
-    }
-  }
-
-  const existing = entriesForRepo(state, repo).find((e) => e.prNumber === fixPr.prNumber);
-  if (existing) {
-    existing.lastSeen = now;
-    return;
-  }
-  upsertEntry(state, repo, {
-    branch: fixPr.branch!,
-    prUrl: fixPr.prUrl,
-    prNumber: fixPr.prNumber,
-    ghsaIds,
-    createdAt: now,
-    lastSeen: now,
-    findings: stateFindings,
-  });
-  log(`${repo}: Fix-PR #${fixPr.prNumber} im State erfasst (${fixPr.status}).`);
+  return { result: res, fixes: fixFindings };
 }
 
 /** Offene CVE-Fix-PRs aus dem reconciled State → Reminder-Infos (Alt in Tagen). */
@@ -823,9 +775,7 @@ function renderMarkdown(report: Report): string {
   const summaryLine =
     `*Repos*: ${report.summary.reposTotal} total / ${report.summary.scanned} gescannt · ` +
     `high/critical-Advisory-Funde: ${report.summary.findings} · LLM-suppressed: ${report.summary.suppressed} · ` +
-    `Fix-PRs: ${report.summary.fixPrs}` +
-    `${report.summary.imagePrs ? ` (+${report.summary.imagePrs} Image)` : ''}` +
-    `${report.summary.pinsPrs ? ` (+${report.summary.pinsPrs} Pins)` : ''} · ` +
+    `neue PRs: ${report.summary.highPrs} High/Critical, ${report.summary.auditPrs} Updates · ` +
     `unpinned deps: ${report.summary.unpinned} · ` +
     `${report.summary.renovateUpdates ? `Renovate-Vorschläge: ${report.summary.renovateUpdates} · ` : ''}` +
     `offene Fix-PRs (Reminder): ${report.summary.reminders}` +
@@ -880,9 +830,13 @@ function renderMarkdown(report: Report): string {
         );
       }
     }
-    if (r.fixPr?.prUrl) lines.push('', `Fix-PR: ${r.fixPr.prUrl} (${r.fixPr.status})`);
-    if (r.imagePr?.prUrl) lines.push('', `Image-PR: ${r.imagePr.prUrl} (${r.imagePr.status})`);
-    if (r.pinsPr?.prUrl) lines.push('', `Pins-PR: ${r.pinsPr.prUrl} (${r.pinsPr.status})`);
+    for (const [label, pr] of [
+      ['High/Critical-PR', r.highPr],
+      ['Update-PR', r.auditPr],
+    ] as const) {
+      if (pr?.prUrl) lines.push('', `${label}: ${pr.prUrl} (${pr.status})`);
+      if (pr?.status === 'failed') lines.push('', `⚠️ ${label} (${pr.branch}) fehlgeschlagen: ${pr.note ?? '?'}`);
+    }
     if (r.images?.length) lines.push('', imageTable(r.images));
     if (r.pins?.length) lines.push('', pinningTable(r.pins));
     lines.push('');
@@ -1068,9 +1022,10 @@ async function sendTelegramFromReport(report: Report, state: State, fixPrs: bool
     report.repos.some((r) => r.images?.some((i) => i.updateAvailable || i.tagMutated) ?? false) ||
     // Base-Image-CVEs zählen nur, wenn SIE neu sind/ihre Zahl sich geändert hat.
     novel.length > 0 ||
-    // Neue Pins-PRs / neue exakte Image-Pinning-Bumps zählen als "neu" (v1.5.0)
-    report.repos.some((r) => r.pinsPr?.status === 'created') ||
-    report.repos.some((r) => r.imagePr?.status === 'created');
+    // Neue/aktualisierte High-PRs, neue Update-PRs und blockierte Branches.
+    report.repos.some((r) => r.highPr?.status === 'created' || r.highPr?.status === 'updated') ||
+    report.repos.some((r) => r.auditPr?.status === 'created') ||
+    report.repos.some((r) => r.highPr?.status === 'failed' || r.auditPr?.status === 'failed');
   const hasReminders = report.reminders.length > 0 || report.pinsReminders.length > 0;
   if (!hasNew && !hasReminders) {
     // Keine neuen Funde UND keine offenen Fix-PRs → Tages-Quittung statt Stille.
@@ -1228,7 +1183,7 @@ export function telegramBody(
       const sum = f.advisory?.summary ? ` — ${trim(f.advisory.summary, 140)}` : '';
       lines.push(`  • ${f.pkg} ${f.version} [${f.severity}]${ghsa}${sum} ${fix}`);
     }
-    if (r.fixPr?.prUrl) lines.push(`  🛠 Fix-PR: ${r.fixPr.prUrl}`);
+    if (r.highPr?.prUrl) lines.push(`  🛠 Fix-PR: ${r.highPr.prUrl}`);
     lines.push('');
   }
   if (suppressedCount > 0) {
@@ -1247,7 +1202,6 @@ export function telegramBody(
   // (kein Auto-PR, aber der Mensch soll es sehen).
   const imgRepos = report.repos.filter(
     (r) =>
-      !!r.imagePr?.prUrl ||
       r.images?.some(
         (i) =>
           !i.note &&
@@ -1303,7 +1257,7 @@ export function telegramBody(
           );
         }
       }
-      if (r.imagePr?.prUrl) lines.push(`  🛠 Image-PR: ${r.imagePr.prUrl}`);
+      if (r.auditPr?.prUrl) lines.push(`  🛠 Update-PR: ${r.auditPr.prUrl}`);
       lines.push('');
     }
   }
@@ -1346,23 +1300,19 @@ export function telegramBody(
       lines.push(`  ⏭ ${r.name}: ${r.status}${r.note ? ` (${trim(r.note, 60)})` : ''}`);
     }
   }
-  const fixed = report.repos.filter((r) => r.fixPr?.status === 'created');
-  if (fixed.length > 0) {
-    lines.push(`Fix-PRs diesmal: ${fixed.map((r) => r.name).join(', ')}`);
-  }
-  const imgFixed = report.repos.filter((r) => r.imagePr?.status === 'created');
-  if (imgFixed.length > 0) {
-    for (const r of imgFixed) {
-      lines.push(`🐳 Image-Pin-PR (floating image tag): *${r.name}* → ${r.imagePr!.prUrl}`);
+  // PR-Übersicht: High/Critical zuerst (Quick-Merge).
+  for (const r of report.repos) {
+    if (r.highPr?.status === 'created' || r.highPr?.status === 'updated') {
+      const state = r.highPr.status === 'created' ? 'neu' : 'aktualisiert';
+      lines.push(`🚨 High/Critical-PR (${state}): *${r.name}* → ${r.highPr.prUrl}`);
     }
   }
-  const pinsFixed = report.repos.filter((r) => r.pinsPr?.status === 'created');
-  if (pinsFixed.length > 0) {
-    for (const r of pinsFixed) {
-      const hasBeta = (r.pins ?? []).some((p) => p.betaPin && p.pinTarget);
-      lines.push(
-        `📌 Pins-PR (${hasBeta ? 'floating deps + beta' : 'floating deps'}): *${r.name}* → ${r.pinsPr!.prUrl}`
-      );
+  for (const r of report.repos) {
+    if (r.auditPr?.status === 'created') lines.push(`📌 Update-PR (neu): *${r.name}* → ${r.auditPr.prUrl}`);
+  }
+  for (const r of report.repos) {
+    for (const pr of [r.highPr, r.auditPr]) {
+      if (pr?.status === 'failed') lines.push(`⚠️ *${r.name}* ${pr.branch}: ${trim(pr.note ?? '?', 160)}`);
     }
   }
   return lines.join('\n\n');

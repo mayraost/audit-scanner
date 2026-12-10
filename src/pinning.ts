@@ -8,7 +8,7 @@
 //   optional/peer. Kein CVE-Bezug, KEIN LLM (deterministisch).
 // - latest über registry.npmjs.org (dist-tags.latest), Cache pro pkg.
 // - Fix-PR (immer-PR-Policy): ALLE floating deps eines Repos → exakte latest-
-//   Versionen in EINEM PR (branch cve-audit/pins-<date>), alle package.json-
+//   Versionen in EINEM PR (Branch audit-updates), alle package.json-
 //   Manifests des Repos in derselben Branch. Downgrade-Guard analog CVE-Fix
 //   (niemals auf kleinere Version). Lockfile-Regen im Manifestverzeichnis.
 //
@@ -37,16 +37,15 @@ import path from 'node:path';
 
 import semver from 'semver';
 
-import { OWNER, log } from './config.js';
-import { b64, decodeB64, ghFetch, ghJson, ghJsonOrNull } from './github.js';
+import { log } from './config.js';
+import { decodeB64 } from './github.js';
 import type { RepoInfo } from './inventory.js';
-import { regenerateLockfile, type FixResult } from './fix-pr.js';
 import { channelCompatible, classifyPrerelease } from './prerelease.js';
 import { npmVersionPublishedAt } from './publish-dates.js';
 import type { RenovateCandidate } from './renovate.js';
 import { collectRenovateCandidates, renovateEnabled } from './renovate.js';
 import { updateEligibility, type Eligibility } from './soaking.js';
-import { upsertEntry, type State } from './state.js';
+import { defaultFileDeps, type ApplyResult, type FileDeps } from './update-branch.js';
 
 
 export type PinSection =
@@ -140,13 +139,7 @@ export interface PeerConflict {
   fallback: string | null;
 }
 
-/** GitHub-contents-Datei inkl. Blob-SHA (Spec Gotcha 1: sha = Blob-SHA). */
-export interface GhFile {
-  sha: string;
-  content: string;
-}
-
-export interface PinDeps {
+export interface PinDeps extends FileDeps {
   /** npm-Packument (dist-tags + time[]) oder null bei Fehler. */
   packument: (pkg: string) => Promise<NpmPackument | null>;
   /** `peerDependencies` einer Paketversion (`npm view pkg@ver peerDependencies`). */
@@ -155,32 +148,6 @@ export interface PinDeps {
   versionsOf: (pkg: string) => Promise<string[] | null>;
   /** Publish-Datum einer Version (Soaking) — injizierbar für Offline-Tests. */
   publishedAt: (pkg: string, version: string) => Promise<{ publishedAt: string | null }>;
-  /** Repo-relativer Pfad unter `ref` → Datei oder null (404). */
-  contentsGet: (repo: string, filePath: string, ref: string) => Promise<GhFile | null>;
-  /** Datei schreiben (sha = Blob-SHA). message ohne `[skip ci]`. */
-  contentsPut: (
-    repo: string,
-    filePath: string,
-    branch: string,
-    blobSha: string,
-    content: string,
-    message: string
-  ) => Promise<void>;
-  /** Lockfile-Regen (tmp-Dir + npm/pnpm CLI). */
-  regenerate: typeof regenerateLockfile;
-  /** PR anlegen → Nummer + URL. */
-  createPr: (
-    repo: string,
-    opts: { title: string; head: string; base: string; body: string; draft: boolean }
-  ) => Promise<{ number: number; url: string }>;
-  /** Branch von einem Commit-SHA anlegen. */
-  createRef: (repo: string, branch: string, sha: string) => Promise<'created' | 'ref-exists'>;
-  /** Branch löschen (Crash-Rest ohne offenen PR; 404 = schon weg, ok). */
-  deleteRef: (repo: string, branch: string) => Promise<void>;
-  /** Default-Branch-Head-SHA. */
-  headSha: (repo: string, defaultBranch: string) => Promise<string>;
-  /** Offener PR für die Branch → Nummer + URL oder null. */
-  findOpenPr: (repo: string, branch: string) => Promise<{ number: number; url: string } | null>;
 }
 
 /** Default-Deps = echte Registry/API/CLI. Tests überschreiben einzelne Felder. */
@@ -193,32 +160,7 @@ export function pinDeps(): PinDeps {
       const r = await npmVersionPublishedAt(pkg, version);
       return { publishedAt: r.publishedAt };
     },
-    contentsGet: (repo, filePath, ref) =>
-      ghJsonOrNull<GhFile>(`/repos/${OWNER}/${repo}/contents/${filePath}?ref=${encodeURIComponent(ref)}`),
-    contentsPut: async (repo, filePath, branch, blobSha, content, message) => {
-      const res = await ghFetch(
-        `/repos/${OWNER}/${repo}/contents/${filePath}?branch=${encodeURIComponent(branch)}`,
-        { method: 'PUT', body: JSON.stringify({ message, content: b64(content), sha: blobSha, branch }) }
-      );
-      if (!res.ok) throw new Error(`contents-PUT ${filePath} ${res.status}: ${(await res.text()).slice(0, 250)}`);
-    },
-    regenerate: regenerateLockfile,
-    createPr: async (repo, o) => {
-      const pr = await ghJson<{ html_url: string; number: number }>(`/repos/${OWNER}/${repo}/pulls`, {
-        method: 'POST',
-        body: JSON.stringify({ title: o.title, head: o.head, base: o.base, body: o.body, draft: o.draft }),
-      });
-      return { number: pr.number, url: pr.html_url };
-    },
-    createRef: (repo, branch, sha) => tryCreateRef(repo, branch, sha),
-    deleteRef: (repo, branch) => deleteRef(repo, branch),
-    headSha: async (repo, defaultBranch) => {
-      const ref = await ghJson<{ object: { sha: string } }>(
-        `/repos/${OWNER}/${repo}/git/ref/heads/${defaultBranch}`
-      );
-      return ref.object.sha;
-    },
-    findOpenPr: (repo, branch) => findOpenPr(repo, branch),
+    ...defaultFileDeps(),
   };
 }
 
@@ -796,16 +738,10 @@ export async function collectPinning(
 
 // ——————————————————————————————— Pins-Fix-PR ————————————————————————————————
 
-export function pinsBranchName(date = new Date()): string {
-  return `cve-audit/pins-${date.toISOString().slice(0, 10)}`;
-}
-
 /**
- * Pins-PR (immer-PR-Policy, deterministisch OHNE LLM): alle fixable floating
- * deps eines Repos in EINEM PR, alle package.json-Manifests in EINER Branch.
- * Lockfile-Regen über das ABDECKENDE Lockfile (eigenes Verzeichnis oder
- * Workspace-Root bei Monorepos) — siehe findCoveringLockfile; ohne Lockfile
- * wird der Kandidat fail-closed ausgelassen (v1.7.0).
+ * Pins (deterministisch OHNE LLM): alle fixable floating deps eines Repos auf
+ * einen Branch, Lockfile-Regen über das ABDECKENDE Lockfile — siehe
+ * findCoveringLockfile; ohne Lockfile wird der Kandidat fail-closed ausgelassen.
  */
 /** Vom Regen berücksichtigte Lockfile-Variante + abgedecktes Manifest. */
 export interface LockTarget {
@@ -879,17 +815,12 @@ export async function findCoveringLockfile(
   return null;
 }
 
-export async function createPinsPr(
+export async function applyPins(
   repo: RepoInfo,
+  branch: string,
   findings: PinFinding[],
-  state: State,
   deps: PinDeps = pinDeps()
-): Promise<FixResult> {
-  if (findings.length === 0) return { status: 'skipped', note: 'keine fixbaren Pins' };
-  if (repo.archived) return { status: 'skipped', note: 'Repo archived — kein Pins-PR (hard guard)' };
-
-  const branch = pinsBranchName();
-  const hasBeta = findings.some((f) => f.betaPin);
+): Promise<ApplyResult> {
   const byManifest = new Map<string, PinFinding[]>();
   for (const f of findings) {
     const cur = byManifest.get(f.manifestPath);
@@ -897,208 +828,125 @@ export async function createPinsPr(
     else byManifest.set(f.manifestPath, [f]);
   }
 
-  try {
-    // Offenen PR zur Branch-ID checken (Dedupe, analog Foto-PRs)
-    const open = await deps.findOpenPr(repo.name, branch);
-    if (open) return { status: 'exists', prUrl: open.url, prNumber: open.number, branch };
-
-    const headSha = await deps.headSha(repo.name, repo.defaultBranch);
-    let created = await deps.createRef(repo.name, branch, headSha);
-    if (created === 'ref-exists') {
-      const openNow = await deps.findOpenPr(repo.name, branch);
-      if (openNow) return { status: 'exists', prUrl: openNow.url, prNumber: openNow.number, branch };
-      // Crash-Rest (v1.8.1): Branch ohne PR → neu aufsetzen, sonst bliebe
-      // `changed` false und der PR entstünde nie (Vorfall 18.11.2026).
-      log(`Pins-PR ${repo.name}: Branch ${branch} existiert ohne offenen PR — wird neu aufgesetzt.`);
-      await deps.deleteRef(repo.name, branch);
-      created = await deps.createRef(repo.name, branch, headSha);
-      if (created === 'ref-exists') {
-        return { status: 'failed', branch, note: `Branch ${branch} ließ sich nicht neu aufsetzen` };
-      }
+  const bumped: string[] = [];
+  const notes: string[] = [];
+  const lockfiles: string[] = [];
+  const skipped: string[] = [];
+  let changed = false;
+  for (const [manifestPath, manifestFindings] of byManifest) {
+    const pkgFile = await deps.contentsGet(repo.name, manifestPath, branch);
+    if (!pkgFile) {
+      notes.push(`${manifestPath} fehlt auf Branch — ${manifestFindings.map((f) => f.pkg).join(', ')} übersprungen`);
+      continue;
     }
-
-    const bumped: string[] = [];
-    const notes: string[] = [];
-    const lockfiles: string[] = [];
-    const skipped: string[] = [];
-    let changed = false;
-    for (const [manifestPath, manifestFindings] of byManifest) {
-      const pkgFile = await deps.contentsGet(repo.name, manifestPath, branch);
-      if (!pkgFile) {
-        notes.push(`${manifestPath} fehlt auf Branch — ${manifestFindings.map((f) => f.pkg).join(', ')} übersprungen`);
+    let json: Record<string, unknown>;
+    try {
+      json = JSON.parse(decodeB64(pkgFile.content)) as Record<string, unknown>;
+    } catch {
+      notes.push(`${manifestPath}: unparsable — ${manifestFindings.map((f) => f.pkg).join(', ')} übersprungen`);
+      continue;
+    }
+    const fileBumped: string[] = [];
+    for (const f of manifestFindings) {
+      const dep = json[f.section] as Record<string, string> | undefined;
+      if (!dep || dep[f.pkg] === undefined) continue;
+      const target = f.pinTarget ?? f.latest;
+      if (!target) continue;
+      if (dep[f.pkg] === target) continue; // zwischendrin exakt geworden
+      // Nie zurückstufen (Branch vom Vortag oder CVE-Fix auf main ist neuer).
+      const have = semver.valid(dep[f.pkg]!);
+      if (have && !f.peerConflict && semver.valid(target) && semver.lt(target, have)) continue;
+      // Peer-Konflikt ohne Ausweichversion → dieser Kandidat bleibt draußen
+      // (fail-closed; der Grund steht im PR-Body, nicht im Manifest-Commit).
+      if (f.peerConflict && !f.pinTarget) {
+        skipped.push(`${manifestPath}: ${f.pkg} — ${peerConflictLabel(f.peerConflict)}`);
         continue;
       }
-      let json: Record<string, unknown>;
-      try {
-        json = JSON.parse(decodeB64(pkgFile.content)) as Record<string, unknown>;
-      } catch {
-        notes.push(`${manifestPath}: unparsable — ${manifestFindings.map((f) => f.pkg).join(', ')} übersprungen`);
-        continue;
-      }
-      const fileBumped: string[] = [];
-      for (const f of manifestFindings) {
-        const dep = json[f.section] as Record<string, string> | undefined;
-        if (!dep || dep[f.pkg] === undefined) continue;
-        const target = f.pinTarget ?? f.latest;
-        if (!target) continue;
-        if (dep[f.pkg] === target) continue; // zwischendrin exakt geworden
-        // Peer-Konflikt ohne Ausweichversion → dieser Kandidat bleibt draußen
-        // (fail-closed; der Grund steht im PR-Body, nicht im Manifest-Commit).
-        if (f.peerConflict && !f.pinTarget) {
-          skipped.push(`${manifestPath}: ${f.pkg} — ${peerConflictLabel(f.peerConflict)}`);
-          continue;
-        }
-        dep[f.pkg] = target;
-        const peerSuffix = f.peerConflict
-          ? `, Peer-Ausweichen: ${f.peerConflict.dep}@${f.peerConflict.depVersion} requires ${f.peerConflict.range} (latest wäre ${f.latest})`
-          : '';
-        const betaSuffix = f.betaPin
-          ? f.pinTargetKind === 'stable'
-            ? ', Beta-Kanal abgeschlossen (beta → stable)'
-            : f.pinTarget !== (prereleaseFloor(f.current) ?? f.current)
-              ? ', Beta-Kanal (beta → beta)'
-              : ', Beta-Kanal (Range → exakt)'
-          : '';
-        fileBumped.push(
-          `${f.pkg}: ${f.current} → ${target} (${f.section}${
-            semver.major(semver.coerce(target) ?? '0.0.0') !== semver.major(semver.coerce(f.current) ?? '0.0.0')
-              ? ', ⚠️ major jump'
-              : ''
-          }${peerSuffix}${betaSuffix})`
-        );
-      }
-      if (fileBumped.length === 0) continue;
-      const updatedPkg = `${JSON.stringify(json, null, 2)}\n`;
-
-      // Lockfile-Regeneration (v1.7.0): das Manifest kann im Repo-Root liegen
-      // ODER in einem Unterverzeichnis (Monorepo). Zuständig ist das Lockfile,
-      // das das Manifest abdeckt: bei npm das Root-`package-lock.json` mit
-      // `workspaces`, sonst das nächste Lockfile im eigenen Verzeichnis.
-      // Findet sich keines, fliegt der Kandidat fail-closed aus dem PR —
-      // ein PR ohne passendes Lockfile bricht `npm ci` und ist wertlos.
-      const lockTarget = await findCoveringLockfile(repo.name, branch, manifestPath, deps);
-      if (!lockTarget) {
-        skipped.push(...fileBumped.map((b) => `${manifestPath}: ${b} — kein abdeckendes Lockfile gefunden`));
-        notes.push(`${manifestPath}: kein abdeckendes Lockfile gefunden — Pin nicht angewandt (fail-closed)`);
-        continue;
-      }
-      // ALLES-ODER-NICHTS (v1.7.2, Defekt 3): der Regen läuft VOR jedem
-      // Schreibzugriff. Schlägt er fehl, wird weder Manifest noch Lockfile
-      // geschrieben — vorher landete das Manifest trotzdem im PR und der
-      // Body behauptete fälschlich "Lockfiles were regenerated".
-      let regen;
-      try {
-        regen = await deps.regenerate(lockTarget.eco, updatedPkg, lockTarget.content, lockTarget.pkgJsonOverrides);
-      } catch (err) {
-        regen = { changed: false, note: err instanceof Error ? err.message : String(err) };
-      }
-      if (!regen.changed || regen.content === undefined) {
-        skipped.push(...fileBumped.map((b) => `${manifestPath}: ${b} — Lockfile-Regen ${lockTarget.path} fehlgeschlagen`));
-        notes.push(
-          `${manifestPath}: Lockfile-Regen von ${lockTarget.path} fehlgeschlagen` +
-            `${regen.note ? ` (${regen.note})` : ''} — Pin nicht angewandt`
-        );
-        continue;
-      }
-      // Reihenfolge: erst Lockfile, dann Manifest. Bricht der zweite PUT, ist
-      // der PR unvollständig statt inkonsistent auf branch-Ebene — beide
-      // Commits entstehen aber vor dem PR, ein offener PR zeigt stets beides.
-      await deps.contentsPut(
-        repo.name,
-        lockTarget.path,
-        branch,
-        lockTarget.sha,
-        regen.content,
-        `chore(cve-audit): regen ${lockTarget.path} (exact pins)`
+      dep[f.pkg] = target;
+      const peerSuffix = f.peerConflict
+        ? `, Peer-Ausweichen: ${f.peerConflict.dep}@${f.peerConflict.depVersion} requires ${f.peerConflict.range} (latest wäre ${f.latest})`
+        : '';
+      const betaSuffix = f.betaPin
+        ? f.pinTargetKind === 'stable'
+          ? ', Beta-Kanal abgeschlossen (beta → stable)'
+          : f.pinTarget !== (prereleaseFloor(f.current) ?? f.current)
+            ? ', Beta-Kanal (beta → beta)'
+            : ', Beta-Kanal (Range → exakt)'
+        : '';
+      fileBumped.push(
+        `${f.pkg}: ${f.current} → ${target} (${f.section}${
+          semver.major(semver.coerce(target) ?? '0.0.0') !== semver.major(semver.coerce(f.current) ?? '0.0.0')
+            ? ', ⚠️ major jump'
+            : ''
+        }${peerSuffix}${betaSuffix})`
       );
-      await deps.contentsPut(
-        repo.name,
-        manifestPath,
-        branch,
-        pkgFile.sha,
-        updatedPkg,
-        `chore(cve-audit): pin dependencies in ${manifestPath} to exact versions`
+    }
+    if (fileBumped.length === 0) continue;
+    const updatedPkg = `${JSON.stringify(json, null, 2)}\n`;
+
+    // Lockfile-Regeneration (v1.7.0): das Manifest kann im Repo-Root liegen
+    // ODER in einem Unterverzeichnis (Monorepo). Zuständig ist das Lockfile,
+    // das das Manifest abdeckt: bei npm das Root-`package-lock.json` mit
+    // `workspaces`, sonst das nächste Lockfile im eigenen Verzeichnis.
+    // Findet sich keines, fliegt der Kandidat fail-closed aus dem PR —
+    // ein PR ohne passendes Lockfile bricht `npm ci` und ist wertlos.
+    const lockTarget = await findCoveringLockfile(repo.name, branch, manifestPath, deps);
+    if (!lockTarget) {
+      skipped.push(...fileBumped.map((b) => `${manifestPath}: ${b} — kein abdeckendes Lockfile gefunden`));
+      notes.push(`${manifestPath}: kein abdeckendes Lockfile gefunden — Pin nicht angewandt (fail-closed)`);
+      continue;
+    }
+    // ALLES-ODER-NICHTS (v1.7.2, Defekt 3): der Regen läuft VOR jedem
+    // Schreibzugriff. Schlägt er fehl, wird weder Manifest noch Lockfile
+    // geschrieben — vorher landete das Manifest trotzdem im PR und der
+    // Body behauptete fälschlich "Lockfiles were regenerated".
+    let regen;
+    try {
+      regen = await deps.regenerate(lockTarget.eco, updatedPkg, lockTarget.content, lockTarget.pkgJsonOverrides);
+    } catch (err) {
+      regen = { changed: false, note: err instanceof Error ? err.message : String(err) };
+    }
+    if (!regen.changed || regen.content === undefined) {
+      skipped.push(...fileBumped.map((b) => `${manifestPath}: ${b} — Lockfile-Regen ${lockTarget.path} fehlgeschlagen`));
+      notes.push(
+        `${manifestPath}: Lockfile-Regen von ${lockTarget.path} fehlgeschlagen` +
+          `${regen.note ? ` (${regen.note})` : ''} — Pin nicht angewandt`
       );
-      changed = true;
-      bumped.push(...fileBumped);
-      if (!lockfiles.includes(lockTarget.path)) lockfiles.push(lockTarget.path);
+      continue;
     }
-
-    if (!changed) {
-      return {
-        status: 'skipped',
-        branch,
-        note: (notes[0] ?? skipped[0] ?? 'keine anwendbaren Pins').slice(0, 280),
-      };
-    }
-
-    const pr = await deps.createPr(repo.name, {
-      title: hasBeta
-        ? 'chore(cve-audit): pin dependencies to exact versions (incl. beta channel updates)'
-        : 'chore(cve-audit): pin floating dependencies to exact versions',
-      head: branch,
-      base: repo.defaultBranch,
-      body: pinsPrBody(repo.name, findings, bumped, notes, lockfiles, skipped),
-      // Draft, wenn ein Kandidat fail-closed rausflog: der PR ist bewusst
-      // unvollständig und braucht menschliche Entscheidung, kein Auto-Merge.
-      draft: skipped.length > 0,
-    });
-    // State-Eintrag kind 'pins' → kein CVE-Reminder-Dupe, dedupe weiterer Läufe.
-    upsertEntry(state, repo.name, {
+    // Reihenfolge: erst Lockfile, dann Manifest. Bricht der zweite PUT, ist
+    // der PR unvollständig statt inkonsistent auf branch-Ebene — beide
+    // Commits entstehen aber vor dem PR, ein offener PR zeigt stets beides.
+    await deps.contentsPut(
+      repo.name,
+      lockTarget.path,
       branch,
-      prUrl: pr.url,
-      prNumber: pr.number,
-      ghsaIds: [],
-      createdAt: new Date().toISOString(),
-      lastSeen: new Date().toISOString(),
-      findings: [],
-      kind: 'pins',
-    });
-    log(`${repo.name}: Pins-PR #${pr.number} im State erfasst.`);
-    return { status: 'created', prUrl: pr.url, prNumber: pr.number, branch, bumped };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    log(`WARN: Pins-PR für ${repo.name} fehlgeschlagen: ${msg}`);
-    return { status: 'failed', branch, note: msg.slice(0, 300) };
+      lockTarget.sha,
+      regen.content,
+      `chore(cve-audit): regen ${lockTarget.path} (exact pins)`
+    );
+    await deps.contentsPut(
+      repo.name,
+      manifestPath,
+      branch,
+      pkgFile.sha,
+      updatedPkg,
+      `chore(cve-audit): pin dependencies in ${manifestPath} to exact versions`
+    );
+    changed = true;
+    bumped.push(...fileBumped);
+    if (!lockfiles.includes(lockTarget.path)) lockfiles.push(lockTarget.path);
   }
-}
 
-async function findOpenPr(repo: string, branch: string): Promise<{ url: string; number: number } | null> {
-  const prs = await ghJsonOrNull<Array<{ html_url: string; number: number }>>(
-    `/repos/${OWNER}/${repo}/pulls?state=open&head=${OWNER}:${encodeURIComponent(branch)}`
-  );
-  return prs && prs.length > 0 ? { url: prs[0]!.html_url, number: prs[0]!.number } : null;
-}
-
-async function tryCreateRef(repo: string, branch: string, sha: string): Promise<'created' | 'ref-exists'> {
-  const res = await ghFetch(`/repos/${OWNER}/${repo}/git/refs`, {
-    method: 'POST',
-    body: JSON.stringify({ ref: `refs/heads/${branch}`, sha }),
-  });
-  if (res.ok) return 'created';
-  const body = await res.text();
-  if (res.status === 422 && /exists/i.test(body)) return 'ref-exists';
-  throw new Error(`ref-create ${res.status}: ${body.slice(0, 200)}`);
-}
-
-/**
- * Crash-Rest aufräumen (v1.8.1): Starb der Lauf zwischen `createRef` und
- * `createPr` (nativer V8-Abbruch, siehe scan-wrapper.sh), blieb ein Branch
- * ohne PR zurück. Beim nächsten Lauf ist `changed` dann false (die Pins stehen
- * schon auf dem Branch) und der PR würde NIE entstehen. Deshalb: Branch ohne
- * offenen PR wird gelöscht und frisch vom aktuellen Base-Head aufgesetzt —
- * die Pins werden deterministisch neu angewendet.
- */
-async function deleteRef(repo: string, branch: string): Promise<void> {
-  const res = await ghFetch(
-    `/repos/${OWNER}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`,
-    { method: 'DELETE' }
-  );
-  // 404 = schon weg (idempotent). Andere Fehler (403/422) sind echt und
-  // sollen den PR-Pfad als 'failed' melden, nicht still weiterlaufen.
-  if (!res.ok && res.status !== 404) {
-    throw new Error(`ref-delete ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  }
+  const allNotes = [...notes, ...skipped];
+  if (!changed) return { changes: [], notes: allNotes };
+  return {
+    changes: bumped,
+    notes: allNotes,
+    body: pinsPrBody(repo.name, findings, bumped, notes, lockfiles, skipped),
+    // Draft, wenn ein Kandidat fail-closed rausflog: bewusst unvollständig.
+    draft: skipped.length > 0,
+  };
 }
 
 function pinsPrBody(

@@ -35,7 +35,7 @@ services:
       # Nightly/Canary-Abweichungen im Report zeigen (Default: aus).
       SHOW_EXOTIC_PRERELEASES: ${SHOW_EXOTIC_PRERELEASES:-0}
       # Renovate-Analyse (v1.7.0): 0 = aus. Renovate legt NIE eigene PRs an –
-      # seine Update-Vorschläge landen im gebündelten cve-audit/pins-<datum>-PR.
+      # seine Update-Vorschläge landen im gebündelten audit-updates-PR.
       ENABLE_RENOVATE: ${ENABLE_RENOVATE:-0}
       RENOVATE_BIN: ${RENOVATE_BIN:-renovate}
     volumes:
