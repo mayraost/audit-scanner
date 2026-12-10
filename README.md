@@ -2,7 +2,7 @@
 
 ![Version](https://img.shields.io/badge/version-1.5.1-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A524%20%2F%2026.13.0-brightgreen)
-![Trivy](https://img.shields.io/badge/trivy-0.76.1-informational)
+![Trivy](https://img.shields.io/badge/trivy-0.77.0-informational)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7.x%2Fstrict-blue)
 
 Nightly CVE-Audit aller Repos im GitHub-Account `mayraost`: Repos werden als
@@ -463,7 +463,7 @@ laufen durch dasselbe Peer-Gate wie floating Pins.
 - **Node ≥ 24** (lokal; `engines` in package.json). Empfohlen/Pinned:
   Node **26.13.0** (`.nvmrc`, Dockerfile-Basis `node:26.13.0-alpine3.24`).
 - Trivy wird im Image **mitgeliefert** (COPY aus
-  `aquasec/trivy:0.76.1`) — lokal muss `trivy` im PATH liegen (bzw. via
+  `aquasec/trivy:0.77.0`) — lokal muss `trivy` im PATH liegen (bzw. via
   `TRIVY_BIN` gesetzt werden).
 - **GitHub-PAT**: Fine-grained PAT erstellen (github.com → Settings →
   Developer settings → Fine-grained personal access tokens):
@@ -652,7 +652,7 @@ Reports liegen unter **`/app/reports/<YYYY-MM-DD>/`** (untagged Drafts in
    BuildKit-Cache-Mount + `tsc`.
 2. **deps-prod**: `npm ci --omit=dev` (eigene Stage, weil nur `semver` als
    Runtime-Dep übrig bleibt).
-3. **runner**: alpine-Runner mit Trivy-Copy (`COPY --from=aquasec/trivy:0.76.1`),
+3. **runner**: alpine-Runner mit Trivy-Copy (`COPY --from=aquasec/trivy:0.77.0`),
    `tzdata` für TZ-Auflösung, `dist` + prod-node_modules + `bin/`.
 
 - **HEALTHCHECK** heartbeat-age-basiert: `interval 15m`, Fail wenn
