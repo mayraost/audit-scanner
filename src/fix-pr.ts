@@ -9,7 +9,7 @@
 // - Nie zurückstufen: steht auf dem Branch schon eine gleich/neuere Version, bleibt sie.
 
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -139,6 +139,8 @@ export async function applyCveFixes(
       workspace = { sha: file?.sha, text, updated: renderPnpmWorkspaceYaml(text, parseOverridesAdded(o)) };
     }
     const workspaceChanged = workspace !== null && workspace.updated !== workspace.text;
+    const context = await regenContext(deps, repo.name, group.dir, branch, group.eco);
+    if (workspace) context['pnpm-workspace.yaml'] = workspace.updated;
     // Nur schreiben, wenn sich inhaltlich etwas ändert (kein Format-Churn).
     const pkgChanged = JSON.stringify(JSON.parse(pkg.text)) !== JSON.stringify(JSON.parse(updatedPkg));
     if (!pkgChanged && !workspaceChanged) continue;
@@ -149,12 +151,7 @@ export async function applyCveFixes(
     const lockFile = lockPath ? await readFile(deps, repo.name, lockPath, branch) : null;
     let lockContent: string | null = null;
     if (lockFile) {
-      const regen = await deps.regenerate(
-        group.eco,
-        updatedPkg,
-        lockFile.text,
-        workspace ? { 'pnpm-workspace.yaml': workspace.updated } : undefined
-      );
+      const regen = await deps.regenerate(group.eco, updatedPkg, lockFile.text, context);
       if (regen.changed && regen.content !== undefined) {
         lockContent = regen.content;
       } else if (regen.note && regen.content === undefined) {
@@ -198,6 +195,51 @@ export async function applyCveFixes(
   const changes = [...bumped, ...overridesAdded];
   if (changes.length === 0) return { changes, notes };
   return { changes, notes, body: await prBody(repo.name, findings, bumped, overridesAdded, lockNote, notes) };
+}
+
+/** `.npmrc`-Schlüssel, die das Lockfile beeinflussen und gefahrlos sind. */
+const NPMRC_KEYS = /^\s*(legacy-peer-deps|strict-peer-deps|install-links)\s*=/;
+
+/**
+ * Nur Resolver-Flags übernehmen: eine komplette Repo-`.npmrc` könnte Registry
+ * oder `${ENV}`-Tokens setzen und so Scanner-Secrets nach außen tragen.
+ */
+export function safeNpmrc(text: string): string {
+  const lines = text.split(/\r?\n/).filter((l) => NPMRC_KEYS.test(l) && !l.includes('$'));
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+/** Relative `.patch`-Pfade aus pnpm-workspace.yaml (ohne `..`, nie absolut). */
+function patchPaths(workspaceYaml: string): string[] {
+  const hits = workspaceYaml.matchAll(/:[ \t]*["']?([\w@][\w@+./-]*\.patch)["']?[ \t]*$/gm);
+  return [...new Set([...hits].map((m) => m[1]!))].filter((p) => !p.split('/').includes('..'));
+}
+
+/** Begleitdateien, ohne die der Lockfile-Regen anders auflöst als das Repo. */
+export async function regenContext(
+  deps: Pick<FileDeps, 'contentsGet'>,
+  repo: string,
+  dir: string,
+  branch: string,
+  eco: string
+): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  const npmrc = await deps.contentsGet(repo, `${dir}.npmrc`, branch);
+  const safe = npmrc ? safeNpmrc(Buffer.from(npmrc.content, 'base64').toString('utf8')) : '';
+  if (safe) files['.npmrc'] = safe;
+  if (eco === 'pnpm') {
+    const ws = await deps.contentsGet(repo, 'pnpm-workspace.yaml', branch);
+    if (ws) {
+      const text = Buffer.from(ws.content, 'base64').toString('utf8');
+      files['pnpm-workspace.yaml'] = text;
+      // patchedDependencies: ohne die Patch-Dateien bricht pnpm ab.
+      for (const patch of patchPaths(text)) {
+        const file = await deps.contentsGet(repo, patch, branch);
+        if (file) files[patch] = Buffer.from(file.content, 'base64').toString('utf8');
+      }
+    }
+  }
+  return files;
 }
 
 /** "pkg → version"-Einträge aus overridesAdded zurück in eine Map zerlegen. */
@@ -344,6 +386,7 @@ export async function regenerateLockfile(
   writeFileSync(path.join(dir, 'package.json'), pkgJson);
   writeFileSync(path.join(dir, lockPath), lockContent);
   for (const [name, content] of Object.entries(extraFiles ?? {})) {
+    mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
     writeFileSync(path.join(dir, name), content);
   }
 

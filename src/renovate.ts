@@ -3,9 +3,9 @@
 //    `--dry-run=lookup` (kein Branch, kein Commit, kein PR) und liefert nur
 //    Vorschläge für EXAKT GEPINNTE deps (Floating-Specs findet der Pinning-
 //    Scanner exakt und braucht kein Renovate).
-// 2. Soaking filtert Renovate selbst (`minimumReleaseAge` aus der Scanner-
-//    Config, abgeleitet aus UPDATE_MIN_AGE_DAYS = EINE Regelquelle) — der
-//    Scanner filtert NICHT nochmal nach Alter.
+// 2. Soaking: `minimumReleaseAge` kommt aus UPDATE_MIN_AGE_DAYS (EINE
+//    Regelquelle). Renovate liefert zu junge Versionen trotzdem mit
+//    `pendingChecks`, daher prüft der Scanner das Alter nochmal selbst.
 // 3. Alle Renovate-Vorschläge landen im bestehenden Pins-PR
 //    (`audit-updates`, siehe publish.ts) — nie ein eigener PR.
 //
@@ -65,6 +65,8 @@ export interface RenovateCandidate {
   releaseTimestamp: string | null;
   ageDays: number | null;
   isBreaking: boolean;
+  /** Renovate: Version besteht die internen Checks (u. a. Mindestalter) nicht. */
+  pendingChecks?: boolean;
 }
 
 /** Ergebnis eines Lookup-Laufs; `note` erklärt Fehler/leere Läufe. */
@@ -181,6 +183,7 @@ interface RawUpdate {
   releaseTimestamp?: unknown;
   newVersionAgeInDays?: unknown;
   isBreaking?: unknown;
+  pendingChecks?: unknown;
 }
 
 interface RawDep {
@@ -276,6 +279,7 @@ export function parseRenovateLog(stdout: string): RenovateResult {
             releaseTimestamp: asString(best.releaseTimestamp),
             ageDays: asNumber(best.newVersionAgeInDays),
             isBreaking: best.isBreaking === true,
+            pendingChecks: best.pendingChecks === true,
           });
         }
       }

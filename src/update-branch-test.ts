@@ -63,7 +63,9 @@ class FakeGitHub implements BranchDeps, FileDeps {
     b.sha = this.next();
     this.puts.push(`${branch}:${p}`);
   };
-  regenerate = async (_e: string, pkgJson: string, lock: string) => {
+  regenContexts: Record<string, string>[] = [];
+  regenerate = async (_e: string, pkgJson: string, lock: string, extra?: Record<string, string>) => {
+    this.regenContexts.push(extra ?? {});
     const content = `lock:${pkgJson}`;
     return { changed: content !== lock, content };
   };
@@ -250,6 +252,28 @@ export async function updateBranchTest(): Promise<number> {
     check('L2 alter PR mit fremdem Commit bleibt', gh.prs[1]!.state === 'open');
     check('L3 alter CVE-PR bleibt ohne Ersatz-PR', gh.prs[2]!.state === 'open');
     check('L4 State kennt nur noch den neuen PR', state.prs.demo?.map((e) => e.branch).join() === AUDIT_BRANCH);
+  }
+
+  // Lockfile-Regen bekommt die Begleitdateien des Repos
+  {
+    const npmrc = 'legacy-peer-deps=true\nregistry=https://example.invalid/\n//example.invalid/:_authToken=${GITHUB_TOKEN}\n';
+    const gh = new FakeGitHub({ ...FILES, '.npmrc': npmrc });
+    await run(gh, { pins: [pin('lodash', '^4.17.0', '4.17.21')], fixes: [cve('4.0.1')] });
+    check(
+      'N1 .npmrc: nur Resolver-Flags an den Regen',
+      gh.regenContexts.length === 2 && gh.regenContexts.every((c) => c['.npmrc'] === 'legacy-peer-deps=true\n'),
+      JSON.stringify(gh.regenContexts)
+    );
+
+    const ws = 'overrides:\n  "a": "1.0.0"\npatchedDependencies:\n  x@1.0.0: patches/x.patch\n  y: ../evil.patch\n';
+    const pnpm = new FakeGitHub({ 'package.json': PKG, 'pnpm-lock.yaml': 'old', 'pnpm-workspace.yaml': ws, 'patches/x.patch': 'diff' });
+    await run(pnpm, { fixes: [{ ...cve('4.0.1'), manifestEco: 'pnpm', manifestPath: 'pnpm-lock.yaml' }] });
+    check('N2 pnpm: vorhandene pnpm-workspace.yaml beim Regen dabei', pnpm.regenContexts[0]?.['pnpm-workspace.yaml'] === ws);
+    check(
+      'N3 pnpm: Patch-Dateien dabei, kein Pfad außerhalb',
+      Object.keys(pnpm.regenContexts[0] ?? {}).sort().join() === 'patches/x.patch,pnpm-workspace.yaml',
+      Object.keys(pnpm.regenContexts[0] ?? {}).join()
+    );
   }
 
   process.stdout.write(ok ? './ update-branch-test PASS\n' : '✗ update-branch-test FAIL\n');

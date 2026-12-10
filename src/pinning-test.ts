@@ -500,6 +500,16 @@ export async function pinningTest(): Promise<number> {
     check('D5d beide Bumps in EINEM package.json-Commit', /"lodash": "4\.18\.1"/.test(manifest) && /"semver": "7\.8\.6"/.test(manifest));
     check('D5d Lockfile im selben PR regeneriert', rec.puts.some((p) => p.path === 'package-lock.json'), rec.puts.map((p) => p.path).join(','));
     check('D5d ein PR für beide Quellen', result.status === 'created' && rec.prBodies.length === 1);
+
+    // (e) Renovate liefert auch zu junge Versionen (pendingChecks) → Scanner prüft selbst.
+    const young = { ...renovate[0]!, releaseTimestamp: new Date().toISOString(), ageDays: 0 };
+    const [fresh] = renovateCandidatesToPinFindings([young], []);
+    check('D5e frische Renovate-Version ist too-young', fresh?.eligibility === 'too-young', String(fresh?.eligibility));
+    const [pending] = renovateCandidatesToPinFindings(
+      [{ ...young, releaseTimestamp: null, ageDays: null, pendingChecks: true }],
+      []
+    );
+    check('D5e pending ohne Datum ist too-young', pending?.eligibility === 'too-young', String(pending?.eligibility));
   }
 
   // ————————————— v1.8.0: Beta-Kanal-PRs (beta → beta / beta → stable) —————————————

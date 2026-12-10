@@ -1,6 +1,6 @@
 # audit-scanner
 
-![Version](https://img.shields.io/badge/version-1.5.1-blue)
+![Version](https://img.shields.io/badge/version-1.9.1-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A524%20%2F%2026.13.0-brightgreen)
 ![Trivy](https://img.shields.io/badge/trivy-0.77.0-informational)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7.x%2Fstrict-blue)

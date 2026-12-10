@@ -39,6 +39,7 @@ import semver from 'semver';
 
 import { log } from './config.js';
 import { decodeB64 } from './github.js';
+import { regenContext } from './fix-pr.js';
 import type { RepoInfo } from './inventory.js';
 import { channelCompatible, classifyPrerelease } from './prerelease.js';
 import { npmVersionPublishedAt } from './publish-dates.js';
@@ -346,8 +347,8 @@ export function prereleaseUpgradeTarget(
  *
  * Arbeitsteilung: der Pinning-Scanner findet FLOATING Specs (`^1.2.3`),
  * Renovate ergänzt EXAKT gepinnte deps, für die es eine neuere Version gibt —
- * die sieht der Pinning-Scanner per Definition nicht. Soaking ist bereits
- * Renovates Sache (`minimumReleaseAge`), hier wird NICHT erneut gefiltert.
+ * die sieht der Pinning-Scanner per Definition nicht. Das Alter wird hier
+ * erneut geprüft (siehe renovateSoaking).
  *
  * Guards: Major/Breaking → nur Report, nie PR (Owner-Regel "Major-Sprünge nur
  * bewusst"). Major-Sprünge müssen von Hand entschieden werden.
@@ -376,6 +377,20 @@ export function renovateCandidatesToPinFindings(
   );
 }
 
+/**
+ * Soaking selbst prüfen: Renovate liefert trotz `minimumReleaseAge` auch zu
+ * junge Versionen (`pendingChecks`), wenn kein älteres Update existiert.
+ */
+function renovateSoaking(c: RenovateCandidate): Pick<PinFinding, 'eligibility' | 'eligibilityLabel' | 'ageDays'> {
+  const publishedAt =
+    c.releaseTimestamp ?? (c.ageDays === null ? null : new Date(Date.now() - c.ageDays * 86_400_000).toISOString());
+  if (publishedAt === null && c.pendingChecks) {
+    return { eligibility: 'too-young', eligibilityLabel: 'zu jung (Renovate pending)', ageDays: null };
+  }
+  const el = updateEligibility({ variantChange: false, publishedAt, cveFix: false });
+  return { eligibility: el.eligibility, eligibilityLabel: el.label, ageDays: el.ageDays };
+}
+
 function mapRenovateCandidates(
   candidates: RenovateCandidate[],
   findings: PinFinding[],
@@ -399,10 +414,7 @@ function mapRenovateCandidates(
       source: 'renovate',
       updateType: c.updateType,
       releaseAgeDays: c.ageDays,
-      // Soaking lief bereits in Renovate → als reif behandelt.
-      eligibility: 'eligible',
-      eligibilityLabel: c.ageDays === null ? 'reif (Renovate)' : `reif (${c.ageDays}d)`,
-      ageDays: c.ageDays,
+      ...renovateSoaking(c),
       // Major/Breaking bleiben report-only (kein PR).
       majorOrBreaking: c.updateType === 'major' || c.isBreaking === true,
     });
@@ -902,7 +914,12 @@ export async function applyPins(
     // Body behauptete fälschlich "Lockfiles were regenerated".
     let regen;
     try {
-      regen = await deps.regenerate(lockTarget.eco, updatedPkg, lockTarget.content, lockTarget.pkgJsonOverrides);
+      const lockDir = lockTarget.path.slice(0, lockTarget.path.lastIndexOf('/') + 1);
+      const context = await regenContext(deps, repo.name, lockDir, branch, lockTarget.eco);
+      regen = await deps.regenerate(lockTarget.eco, updatedPkg, lockTarget.content, {
+        ...context,
+        ...lockTarget.pkgJsonOverrides,
+      });
     } catch (err) {
       regen = { changed: false, note: err instanceof Error ? err.message : String(err) };
     }
