@@ -1,7 +1,7 @@
 # audit-scanner
 
 ![Version](https://img.shields.io/badge/version-1.9.1-blue)
-![Node](https://img.shields.io/badge/node-%E2%89%A524%20%2F%2026.13.0-brightgreen)
+![Node](https://img.shields.io/badge/node-%E2%89%A524%20%2F%2026.15.0-brightgreen)
 ![Trivy](https://img.shields.io/badge/trivy-0.77.0-informational)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7.x%2Fstrict-blue)
 
@@ -461,7 +461,7 @@ laufen durch dasselbe Peer-Gate wie floating Pins.
 ### Voraussetzungen
 
 - **Node ≥ 24** (lokal; `engines` in package.json). Empfohlen/Pinned:
-  Node **26.13.0** (`.nvmrc`, Dockerfile-Basis `node:26.13.0-alpine3.24`).
+  Node **26.15.0** (`.nvmrc`, Dockerfile-Basis `node:26.15.0-alpine3.24`).
 - Trivy wird im Image **mitgeliefert** (COPY aus
   `aquasec/trivy:0.77.0`) — lokal muss `trivy` im PATH liegen (bzw. via
   `TRIVY_BIN` gesetzt werden).
@@ -648,7 +648,7 @@ Reports liegen unter **`/app/reports/<YYYY-MM-DD>/`** (untagged Drafts in
 
 3-Stage-Dockerfile:
 
-1. **build** (`node:26.13.0-alpine3.24` exakt gepinnt): `npm ci` mit
+1. **build** (`node:26.15.0-alpine3.24` exakt gepinnt): `npm ci` mit
    BuildKit-Cache-Mount + `tsc`.
 2. **deps-prod**: `npm ci --omit=dev` (eigene Stage, weil nur `semver` als
    Runtime-Dep übrig bleibt).
@@ -776,7 +776,7 @@ Kompakte Release-Historie (git history; Version in package.json):
 - `DEEPINFRA_API_KEY` geht nur in den Authorization-Header (niemals loggen).
 - **Self-scan Dogfooding**: `SKIP_REPOS` ist default leer — der Scanner scannt
   sein eigenes Repo mit. Das eigene Repo ist exakt gepinnt (package.json,
-  `node:26.13.0-alpine3.24`, trivy `0.76.1`) — self-scan muss leer durchlaufen.
+  `node:26.15.0-alpine3.24`, trivy `0.77.0`) — self-scan muss leer durchlaufen.
 
 ## Lizenz
 
