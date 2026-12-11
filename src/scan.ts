@@ -254,9 +254,15 @@ export async function runScan(opts: {
   const rssStart = process.memoryUsage().rss;
   let rssMax = rssStart;
   let rssLastWarn = 0;
+  let peakInfo = '';
   const noteRss = (label: string): void => {
-    const rss = process.memoryUsage().rss;
-    if (rss > rssMax) rssMax = rss;
+    const mu = process.memoryUsage();
+    const rss = mu.rss;
+    if (rss > rssMax) {
+      rssMax = rss;
+      // v1.9.5: Phase + Aufschlüsselung des Peaks (Heap vs. extern/ArrayBuffer vs. Rest).
+      peakInfo = `${label} (heap ${Math.round(mu.heapUsed / 1048576)}/${Math.round(mu.heapTotal / 1048576)} MB, external ${Math.round(mu.external / 1048576)} MB, arrayBuffers ${Math.round(mu.arrayBuffers / 1048576)} MB)`;
+    }
     // Erst ab 1 GB und dann nur bei +25 % erneut warnen (kein Log-Spam).
     if (rss >= RSS_WARN_BYTES && rss >= rssLastWarn * 1.25) {
       rssLastWarn = rss;
@@ -317,7 +323,9 @@ export async function runScan(opts: {
 
       try {
         const repoDir = await downloadTarball(scanTmp, repo);
+        noteRss(`${repo.name}:tarball`);
         const trivyReport = await runTrivy(repo.name, repoDir, scanTmp);
+        noteRss(`${repo.name}:trivy`);
         const nums = collectFindings(trivyReport);
         const { result, fixes } = await finalizeRepoResult(res, nums, repo, opts.fixPrs, repoDir, state);
         results.push(result);
@@ -333,6 +341,7 @@ export async function runScan(opts: {
           const imsg = ierr instanceof Error ? ierr.message : String(ierr);
           log(`WARN: Image-Scan für ${repo.name} fehlgeschlagen: ${imsg}`);
         }
+        noteRss(`${repo.name}:images`);
         // Pinning-Scan (v1.5.0): package.json-Specifier exakt? KEIN LLM.
         try {
           const pin = await collectPinning(repo, repoDir);
@@ -342,6 +351,7 @@ export async function runScan(opts: {
           const pmsg = perr instanceof Error ? perr.message : String(perr);
           log(`WARN: Pinning-Scan für ${repo.name} fehlgeschlagen: ${pmsg}`);
         }
+        noteRss(`${repo.name}:pinning`);
         // Immer aufrufen: offene Update-PRs bekommen täglich den Default-Branch.
         if (opts.fixPrs) {
           const vulnerableImages = new Set(
@@ -351,6 +361,7 @@ export async function runScan(opts: {
           result.highPr = published.highPr;
           result.auditPr = published.auditPr;
           result.renovatePr = published.renovatePr;
+          noteRss(`${repo.name}:publish`);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -363,7 +374,7 @@ export async function runScan(opts: {
   } finally {
     fs.rmSync(scanTmp, { recursive: true, force: true });
   }
-  log(`Speicher: RSS-Peak ≈ ${mb(rssMax)} MB (Start ${mb(rssStart)} MB) — ${results.length} Repos verarbeitet.`);
+  log(`Speicher: RSS-Peak ≈ ${mb(rssMax)} MB (Start ${mb(rssStart)} MB) bei ${peakInfo || '?'} — ${results.length} Repos verarbeitet.`);
 
   // Digest-Cache persistieren (90-Tage-Prune + Write), nur wenn der Lauf bis
   // hierhin kam — Throws aus dem Loop landen gar nicht erst hier.
