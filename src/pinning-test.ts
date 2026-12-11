@@ -35,8 +35,10 @@ import {
   prereleaseUpgradeTarget,
   renovateCandidatesToPinFindings,
   applyRenovateSoakingFallback,
+  applyPeerGateToFindings,
   soakingFallbackVersion,
 } from './pinning.js';
+import { stripChangedFromLock } from './fix-pr.js';
 import { isBelievable, registryTagCandidates, type ManifestProbe } from './release-check.js';
 import { splitRef } from './image-scan.js';
 import type { RepoInfo } from './inventory.js';
@@ -824,6 +826,47 @@ export async function pinningTest(): Promise<number> {
       await applyRenovateSoakingFallback(fsNone, { ...deps, versionsOf: async () => { throw new Error('offline'); } });
       check('S6 Renovate-Fallback fail-soft bei Registry-Fehler', fsNone[0]?.eligibility === 'too-young' && fsNone[0]?.pinTarget === undefined);
     }
+  }
+
+  // v1.9.8: Peer-Gate rechnet Geschwister mit ihrer ZIEL-Version (Payload 3.94.2 → 3.95.0 gemeinsam)
+  {
+    const daysAgo = (n: number): string => new Date(Date.now() - n * 86_400_000 - 3_600_000).toISOString();
+    const mkRec = (): PinTestRecorder => ({ puts: [], prBodies: [], prDrafts: [], deletedRefs: [] });
+    const registry: Record<string, FakePkg> = {
+      payload: { latest: '3.95.0', versions: { '3.94.2': {}, '3.95.0': {} } },
+      '@payloadcms/db-postgres': { latest: '3.95.0', versions: { '3.94.2': { payload: '3.94.2' }, '3.95.0': { payload: '3.95.0' } } },
+    };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinning-family-'));
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', dependencies: { payload: '3.94.2', '@payloadcms/db-postgres': '3.94.2' } }));
+    const deps = fakeDeps({ registry, published: {} }, mkRec());
+    const mk = (pkg: string, age: number) => ({ packageFile: 'package.json', depName: pkg, depType: 'dependencies', currentValue: '3.94.2', newVersion: '3.95.0', updateType: 'minor', releaseTimestamp: daysAgo(age), ageDays: age, isBreaking: false });
+    const both = renovateCandidatesToPinFindings([mk('payload', 5), mk('@payloadcms/db-postgres', 5)] as never, []);
+    await applyPeerGateToFindings(both, dir, deps);
+    check('P1 Payload + db-postgres gemeinsam → kein Peer-Konflikt, beide 3.95.0', both.every((f) => !f.peerConflict && (f.pinTarget ?? f.latest) === '3.95.0'), JSON.stringify(both.map((f) => [f.pkg, f.pinTarget, !!f.peerConflict])));
+    const young = renovateCandidatesToPinFindings([mk('payload', 5), mk('@payloadcms/db-postgres', 1)] as never, []);
+    await applyPeerGateToFindings(young, dir, deps);
+    const pl = young.find((f) => f.pkg === 'payload');
+    check('P1 Geschwister zu jung → payload bleibt bei 3.94.2 (Konflikt)', !!pl?.peerConflict && pl.pinTarget === '3.94.2', JSON.stringify(pl && [pl.pinTarget, !!pl.peerConflict]));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // v1.9.8: ERESOLVE-Retry entfernt Lock-Knoten geänderter Deps (+ Payload-Familie)
+  {
+    const lock = JSON.stringify({ lockfileVersion: 3, packages: {
+      '': { name: 'demo' },
+      'node_modules/payload': { version: '3.94.2' },
+      'node_modules/@payloadcms/db-postgres': { version: '3.94.2' },
+      'node_modules/@payloadcms/drizzle': { version: '3.94.2' },
+      'node_modules/lodash': { version: '4.17.20' },
+      'node_modules/semver': { version: '7.6.0' },
+      'node_modules/payload/node_modules/foo': { version: '1.0.0' },
+    } });
+    const pkg = JSON.stringify({ dependencies: { payload: '3.94.2', '@payloadcms/db-postgres': '3.95.0', lodash: '4.17.20', semver: '7.6.0' } });
+    const out = stripChangedFromLock(lock, pkg);
+    const keys = out ? Object.keys((JSON.parse(out) as { packages: Record<string, unknown> }).packages) : [];
+    check('L1 Familie geändert → payload + @payloadcms/* raus, Rest bleibt', !keys.includes('node_modules/payload') && !keys.includes('node_modules/@payloadcms/db-postgres') && !keys.includes('node_modules/@payloadcms/drizzle') && keys.includes('node_modules/lodash') && keys.includes('node_modules/semver') && keys.includes('node_modules/payload/node_modules/foo'), keys.join(','));
+    check('L1 nichts geändert → null', stripChangedFromLock(lock, JSON.stringify({ dependencies: { payload: '3.94.2', lodash: '4.17.20' } })) === null);
+    check('L1 kaputtes JSON → null', stripChangedFromLock('{', pkg) === null);
   }
 
   // ————————————————————————— Crash-Rest (v1.8.1) —————————————————————————

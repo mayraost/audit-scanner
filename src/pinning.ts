@@ -745,6 +745,16 @@ export async function applyPeerGateToFindings(
   deps: PinDeps
 ): Promise<void> {
   const manifestCache = new Map<string, Record<string, unknown>>();
+  // v1.9.8: Geschwister, die im selben Lauf gebumpt werden (reif, kein Major), zählen mit
+  // ihrer ZIEL-Version. Sonst blockiert z. B. `payload@3.95.0` gegen
+  // `@payloadcms/db-postgres@3.94.2` (Peer `3.95.0`), obwohl beide zusammen auf 3.95.0
+  // gehen → Fallback auf current, Rest geht hoch → `npm install` ERESOLVE.
+  const planned = new Map<string, string>();
+  for (const g of findings) {
+    if (!PR_SECTIONS.includes(g.section) || g.betaPin || g.majorOrBreaking || g.eligibility === 'too-young') continue;
+    const t = g.pinTarget ?? g.latest;
+    if (t && semver.valid(t)) planned.set(`${g.manifestPath}|${g.pkg}`, t);
+  }
   for (const f of findings) {
     if (!PR_SECTIONS.includes(f.section) || !f.latest || f.betaPin || f.majorOrBreaking) continue;
     let json = manifestCache.get(f.manifestPath);
@@ -761,7 +771,7 @@ export async function applyPeerGateToFindings(
       const sect = json[s];
       if (!sect || typeof sect !== 'object') continue;
       for (const [k, v] of Object.entries(sect as Record<string, unknown>)) {
-        if (typeof v === 'string' && k !== f.pkg) others[k] = v;
+        if (typeof v === 'string' && k !== f.pkg) others[k] = planned.get(`${f.manifestPath}|${k}`) ?? v;
       }
     }
     const conflict = await peerGate(f.pkg, f.pinTarget ?? f.latest, others, {

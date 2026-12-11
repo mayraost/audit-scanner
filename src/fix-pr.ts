@@ -372,6 +372,50 @@ interface RegenResult {
   note?: string;
 }
 
+/**
+ * ERESOLVE-Retry (v1.9.8): Exakt gepinnte Peer-Gruppen (Payload: `payload` und alle
+ * `@payloadcms/*` verlangen `peer payload@<exakt>`) lassen sich mit `--package-lock-only`
+ * nicht schrittweise anheben — npm hält die alten Lock-Knoten fest und meldet ERESOLVE.
+ * Lösung: Lock-Einträge der direkt geänderten Deps (plus der Payload-Familie, sobald ein
+ * Mitglied geändert ist) entfernen, npm löst sie dann gemeinsam neu auf. Rest des Locks bleibt.
+ * null = nichts zu entfernen / kein `packages`-Lock (v1).
+ */
+export function stripChangedFromLock(lockContent: string, pkgJson: string): string | null {
+  let lock: { packages?: Record<string, { version?: string }> };
+  let pkg: Record<string, Record<string, string> | undefined>;
+  try {
+    lock = JSON.parse(lockContent);
+    pkg = JSON.parse(pkgJson);
+  } catch {
+    return null;
+  }
+  if (!lock.packages) return null;
+  const isFamily = (n: string): boolean => n === 'payload' || n.startsWith('@payloadcms/');
+  const direct: Record<string, string> = {};
+  for (const sec of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    Object.assign(direct, pkg[sec] ?? {});
+  }
+  const changed = Object.entries(direct)
+    .filter(([n, spec]) => {
+      const have = lock.packages?.[`node_modules/${n}`]?.version;
+      return have !== undefined && /^\d+\.\d+\.\d+/.test(spec) && have !== spec;
+    })
+    .map(([n]) => n);
+  if (changed.length === 0) return null;
+  const familyChanged = changed.some(isFamily);
+  const drop = new Set(changed);
+  let removed = 0;
+  for (const key of Object.keys(lock.packages)) {
+    const m = /^node_modules\/((?:@[^/]+\/)?[^/]+)$/.exec(key);
+    if (!m) continue;
+    if (drop.has(m[1]!) || (familyChanged && isFamily(m[1]!))) {
+      delete lock.packages[key];
+      removed++;
+    }
+  }
+  return removed > 0 ? `${JSON.stringify(lock, null, 2)}\n` : null;
+}
+
 /** Lockfile im tmp-Checkout regenerieren (Spec: npm/pnpm, keine Scripts, kein node_modules). */
 export async function regenerateLockfile(
   eco: string,
@@ -392,17 +436,23 @@ export async function regenerateLockfile(
 
   try {
     if (eco === 'npm') {
-      await execFileP(
-        'npm',
-        ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'],
-        {
+      const runNpm = (): Promise<unknown> =>
+        execFileP('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'], {
           cwd: dir,
           // npm >= 12 schließt remote-tarball-Bezüge standardmäßig vom
           // Regenerieren aus (EALLOWREMOTE); für lockfile-only Regen erlaubt.
           env: { ...process.env, NPM_CONFIG_ALLOW_REMOTE: 'all' },
           timeout: 5 * 60_000,
-        }
-      );
+        });
+      try {
+        await runNpm();
+      } catch (first) {
+        const text = `${first instanceof Error ? first.message : ''}${(first as { stderr?: string }).stderr ?? ''}`;
+        const stripped = /ERESOLVE/.test(text) ? stripChangedFromLock(lockContent, pkgJson) : null;
+        if (!stripped) throw first;
+        writeFileSync(path.join(dir, lockPath), stripped);
+        await runNpm();
+      }
     } else if (eco === 'pnpm') {
       await execFileP('corepack', ['pnpm', 'install', '--lockfile-only'], {
         cwd: dir,
