@@ -1,6 +1,6 @@
 # audit-scanner
 
-![Version](https://img.shields.io/badge/version-1.9.1-blue)
+![Version](https://img.shields.io/badge/version-1.9.2-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A524%20%2F%2026.15.0-brightgreen)
 ![Trivy](https://img.shields.io/badge/trivy-0.77.0-informational)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7.x%2Fstrict-blue)
@@ -551,6 +551,7 @@ node dist/index.js test-telegram
 node dist/index.js triage-test  # LLM-Triage mit 2 Fake-Findings (kein Scan/Telegram)
 node dist/index.js state-test   # State-Dedupe-Selbsttest (simuliert, Fake-Branch)
 node dist/index.js image-vulns-test # Image-Vuln-Novelty-Selbsttest (synthetisch)
+node dist/index.js priority-test # 🔴/🟢/⏳-Einstufung, Gruppierung, Alpine-Variante (offline)
 node dist/index.js image-freshness-test # Variant-Matching/Freshness (kein Netz)
 node dist/index.js pinning-test  # Pins-PR-Qualität (Fakes, kein Netz)
 node dist/index.js renovate-test # Renovate-Parser + Lockfile-Abdeckung (Fakes)
@@ -708,6 +709,7 @@ Kompakte Release-Historie (git history; Version in package.json):
 | v1.8.1 | Crash-Resilienz: Wrapper wiederholt native V8-Abbrüche (rc 133/134/139) genau einmal, solange kein Report geschrieben wurde; `--report-on-fatalerror`; RSS-Peak im Log; Alarm-Hinweis 26 h statt 48 h; Branch-ohne-PR-Crash-Rest wird neu aufgesetzt (Pins/Fix/Image) |
 | v1.8.2 | Image-Scan-Fixes: Digest-Pins (`tag@sha256:…`) werden wieder getrackt (Tag-Freshness + Tag-Mutation + CVE-Scan, weiter kein Auto-PR) statt übersprungen; „Release ohne Image" ist an die belastbare Registry-Probe gebunden (`upstreamReleaseWithoutImage`, HTTP-2xx = vorhanden, Retry bei transienten Fehlern) — behebt den täglichen trivy-False-Positive |
 | v1.9.0 | Feste Update-Branches `high-audit-updates` (High/Critical) und `audit-updates` statt datierter Branches: täglich Default-Branch reinmergen, Updates anhängen, `update-branch-test` |
+| v1.9.2 | Report-Überarbeitung (Telegram + report.md, eine zentrale Einstufung `classifyPriority` in `src/priority.ts`): Blöcke 🔴 Dringend mergen (High/Critical-PR, offene CVE-Fix-PRs, Critical-Image mit neuerem Tag, Tag-Mutation, blockierte Branches) → 🟢 Nice to have (Update-/Pins-PR, Beta, Renovate, Image-Updates) → ⏳ Noch nicht fixbar (kein neuerer Tag, Soaking mit „reif ab <Datum>“, Release ohne Image); identische Befunde über mehrere Repos zu einer Zeile gruppiert (`node:26.15.0-alpine3.25 [H22/C0] — 7 Repos`), Kappung 15 Zeilen je Block; ersetzt die überlappenden Telegram-Sektionen 🐳/🛡/Beta/Reminder. Kein „Pin auf neueren Tag erhöhen“ ohne neueren Tag (`imageVulnTelegramAdvice`), Digest-Refs gekürzt. Alpine-Variantenupdates (`Alpine 3.24 → 3.25 verfügbar` / `Alpine 3.25 aktuell`, Soaking gilt auch dort, report-only); „variant drift“ meldet keine ältere Variante mehr (jetzt „OS-Basis-Variante verfügbar“). GitHub-404 im Upstream-Release-Check (Docker-Hub-Namespace ≠ GitHub-Repo) wird still übersprungen. Neuer `priority-test` |
 
 ## Tests & Sicherheit
 

@@ -32,11 +32,9 @@ import { ageInDays, updateEligibility } from './soaking.js';
 import { loadInventory } from './inventory.js';
 import { llmEnabled, triageFindings, type TriageInput } from './llm.js';
 import {
-  IMAGE_VULN_TELEGRAM_MAX_LINES,
   collectImageVulnFindings,
   digestPinStatusText,
   imageVulnAdvice,
-  imageVulnLines,
   novelImageVulns,
   runScan,
   shortDigest,
@@ -58,6 +56,8 @@ import {
 } from './state.js';
 import { sendTelegramReport } from './telegram.js';
 import { pinningTest } from './pinning-test.js';
+import { alpineOf, newestAlpineVariant } from './image-scan.js';
+import { PRIORITY_TELEGRAM_MAX_LINES, classifyPriority, priorityMarkdownLines, priorityTelegramLines } from './priority.js';
 import { updateBranchTest } from './update-branch-test.js';
 import { failureNotifyTest } from './failure-notify-test.js';
 import { notifyScanFailure, renderFailureMessage } from './failure-notify.js';
@@ -99,6 +99,9 @@ COMMANDS
   state-test    PR-Dedupe-State: parse/reconciliation-Selbsttest mit simulierten Entries,
                 PR-Status-Check gegen mayraost/audit-scanner (Fake-Branch → kein offener
                 PR erwartet). Keine echten PRs, kein Telegram-Versand.
+  priority-test Prioritäts-Blöcke 🔴 Dringend / 🟢 Nice to have / ⏳ Noch nicht
+                fixbar (Telegram + report.md), Gruppierung über Repos, Alpine-
+                Variante. Offline, kein Telegram.
   image-vulns-test  Image-Vuln-Findings/Novelty: synthetische Report-/State-Objekte,
                 Legacy-state.json, H/C-Änderung, Telegram-🛡-Sektion + Kappung.
                 Kein Scan, kein Telegram-Versand.
@@ -242,6 +245,10 @@ async function main(): Promise<void> {
       // Purer Selbsttest der Image-Freshness-Matching-Logik (v1.6.0):
       // kein Scan, kein Registry-Zugriff, kein PR, kein Telegram.
       process.exitCode = await imageFreshnessTest();
+      return;
+    }
+    case 'priority-test': {
+      process.exitCode = priorityTest();
       return;
     }
     case 'image-vulns-test': {
@@ -469,7 +476,7 @@ async function imageFreshnessTest(): Promise<number> {
   );
   check('node strictlyNewer(false) → bleibt aktuell', n26 !== null && strictlyNewer('26.13.0-alpine3.24', n26) === false);
   const n26drift = variantDriftTag('26.13.0-alpine3.24', node26);
-  check('node variantDrift (semver-gleich, andere alpine-Version) vorhanden', n26drift === '26.13.0-alpine3.21', `drift=${n26drift ?? 'null'}`);
+  check('node variantDrift: ältere Alpine ist KEIN Drift (v1.9.2)', n26drift === null, `drift=${n26drift ?? 'null'}`);
 
   // 3) floating Major-Tag → exactPin im selben Major
   const n24 = newestExactTag('24-alpine', ['24.12.0-alpine3.24']);
@@ -581,6 +588,91 @@ async function imageFreshnessTest(): Promise<number> {
   );
 
   process.stdout.write(ok ? './ image-freshness-test PASS\n' : '✗ image-freshness-test FAIL\n');
+  return ok ? 0 : 1;
+}
+
+
+function fakeReport(repos: RepoResult[], over: Partial<Report> = {}): Report {
+  return {
+    generatedAt: '2026-12-11T12:00:00Z',
+    owner: 'mayraost',
+    summary: {
+      reposTotal: repos.length, scanned: repos.length, findings: 0, suppressed: 0, highPrs: 0, auditPrs: 0,
+      unpinned: 0, apiCalls: 0, reminders: 0, imageVulns: { high: 0, critical: 0, images: 0 },
+    },
+    reminders: [],
+    pinsReminders: [],
+    imageVulnFindings: collectImageVulnFindings(repos),
+    repos,
+    ...over,
+  };
+}
+
+/** Telegram-Zeile (• …) für ein einzelnes Image-Vuln-Finding in Repo `demo`. */
+function tgImageLine(o: { image: string; high: number; critical: number; digestChanged?: boolean; updateAvailable?: boolean }): string {
+  const img: ImageFinding = { ...fakeImage(o.image, o.high, o.critical, ['Dockerfile']), digestChanged: o.digestChanged ?? false, updateAvailable: o.updateAvailable ?? false };
+  const rep = fakeReport([fakeRepo('demo', [img])]);
+  return telegramBody(rep, true, rep.imageVulnFindings).split('\n').find((l) => l.includes('•')) ?? '';
+}
+
+/** priority-test (v1.9.2): 🔴/🟢/⏳-Einstufung, Gruppierung, Alpine-Variante. Offline. */
+function priorityTest(): number {
+  let ok = true;
+  const check = (label: string, cond: boolean, detail = ''): void => {
+    process.stdout.write(`${cond ? 'OK  ' : 'FAIL'} ${label}${detail ? ` — ${detail}` : ''}\n`);
+    ok &&= cond;
+  };
+  const NODE = 'node:26.15.0-alpine3.25';
+  const names = ['repo-a', 'repo-b', 'repo-c', 'repo-d', 'repo-e', 'repo-f', 'repo-g'];
+
+  // ⏳: identischer Befund in 7 Repos ohne neueren Tag → EINE Zeile
+  const waitingRepos = names.map((n) => fakeRepo(n, [fakeImage(NODE, 22, 0, ['Dockerfile'])]));
+  const rw = fakeReport(waitingRepos);
+  const gw = classifyPriority(rw);
+  check('⏳ 7 Repos → 1 Gruppe', gw.length === 1 && gw[0]?.bucket === 'waiting' && gw[0]?.repos.length === 7, JSON.stringify(gw.map((g) => [g.bucket, g.repos.length])));
+  const tw = telegramBody(rw, true, rw.imageVulnFindings);
+  check('⏳ Telegram: eine Zeile "7 Repos" + kein Pin-Rat', /⏳ Noch nicht fixbar/.test(tw) && /\[H22\/C0\].*7 Repos: repo-a, repo-b, repo-c, repo-d \+3/.test(tw) && !/Pin auf neueren/.test(tw) && !/🔴|🟢/.test(tw), tw);
+
+  // 🔴 + 🟢 + ⏳ gemischt
+  const critImg = { ...fakeImage('node:22.23.5-slim', 57, 2, ['Dockerfile']), updateAvailable: true, newestSameMajor: '22.23.6-slim', eligibility: 'eligible' as const };
+  const youngImg = { ...fakeImage('postgres:17.9-alpine3.23', 0, 0, ['compose.yml']), updateAvailable: true, newestSameMajor: '17.10-alpine3.23', eligibility: 'too-young' as const, eligibilityLabel: 'zu jung (1d)', ageDays: 1 };
+  const alpImg = { ...fakeImage('node:26.15.0-alpine3.24', 0, 0, ['Dockerfile']), alpineUpdate: '26.15.0-alpine3.25', alpineEligibility: 'eligible' as const, alpineAgeDays: 9 };
+  const mixed = fakeReport([
+    { ...fakeRepo('repo-a', [critImg, youngImg]), highPr: { status: 'created', prUrl: 'https://github.com/mayraost/repo-a/pull/1', branch: 'high-audit-updates' } },
+    { ...fakeRepo('repo-b', [alpImg]), auditPr: { status: 'exists', prUrl: 'https://github.com/mayraost/repo-b/pull/2', branch: 'audit-updates' } },
+  ]);
+  const gm = classifyPriority(mixed);
+  const has = (b: string, re: RegExp): boolean => gm.some((g) => g.bucket === b && re.test(g.text));
+  check('🔴 High/Critical-PR', has('urgent', /High\/Critical-PR \(neu\)/));
+  check('🔴 Critical-Image mit neuerem Tag', has('urgent', /node:22\.23\.5-slim \[H57\/C2\] → Pin auf neueren Tag/));
+  check('🟢 Update-PR', has('nice', /Update-PR/));
+  check('🟢 Alpine 3.24 → 3.25 verfügbar, ohne [H0/C0]-Rauschen', has('nice', /alpine3\.24 Alpine 3\.24 → 3\.25 verfügbar/) && !has('nice', /\[H0\/C0\]/));
+  check('⏳ zu jung mit "reif ab"', has('waiting', /postgres:17\.9-alpine3\.23.*zu jung \(1d\), reif ab 2026-12-13/), JSON.stringify(gm.filter((g) => g.bucket === 'waiting').map((g) => g.text)));
+  const tm = telegramBody(mixed, true, mixed.imageVulnFindings);
+  check('Reihenfolge 🔴 → 🟢 → ⏳', tm.indexOf('🔴') >= 0 && tm.indexOf('🔴') < tm.indexOf('🟢') && tm.indexOf('🟢') < tm.indexOf('⏳'), tm);
+  const md = priorityMarkdownLines(gm).join('\n');
+  check('report.md: gleiche Einstufung', /🔴 Dringend mergen/.test(md) && /🟢 Nice to have/.test(md) && /⏳ Noch nicht fixbar/.test(md) && /High\/Critical-PR \(neu\)/.test(md), md);
+
+  // leer → keine Blöcke
+  const empty = fakeReport([fakeRepo('repo-z', [])]);
+  check('leer: keine Blöcke', classifyPriority(empty).length === 0 && priorityTelegramLines([]).length === 0);
+  check('leer: report.md "Nichts zu tun"', priorityMarkdownLines([]).join('\n').includes('Nichts zu tun'));
+
+  // Alpine-Variante
+  const tags = ['26.15.0-alpine3.24', '26.15.0-alpine3.25', '26.16.0-alpine3.24', '26.16.0-alpine3.25', '26.15.0'];
+  check('Alpine: neuere Minor vorhanden (3.24 → 3.25)', newestAlpineVariant('26.15.0-alpine3.24', ['26.15.0-alpine3.24', '26.15.0-alpine3.25']) === '26.15.0-alpine3.25');
+  check('Alpine: Pin schon neueste (3.25) → null', newestAlpineVariant('26.15.0-alpine3.25', tags) === null);
+  check('Alpine: neuere Version + neuere Variante → höchste Alpine, höchste Version', newestAlpineVariant('26.15.0-alpine3.24', tags) === '26.16.0-alpine3.25', String(newestAlpineVariant('26.15.0-alpine3.24', tags)));
+  check('variantDrift: Pin alpine3.25 meldet KEIN 3.24 mehr', variantDriftTag('26.15.0-alpine3.25', tags) === null, String(variantDriftTag('26.15.0-alpine3.25', tags)));
+  check('alpineOf', alpineOf('26.15.0-alpine3.25')?.join('.') === '3.25' && alpineOf('22.23.5-slim') === null);
+  const upd = { ...fakeImage('node:26.15.0-alpine3.24', 0, 0, ['Dockerfile']), updateAvailable: true, newestSameMajor: '26.16.0-alpine3.24', eligibility: 'eligible' as const, alpineUpdate: '26.16.0-alpine3.25', alpineEligibility: 'eligible' as const };
+  const gu = classifyPriority(fakeReport([fakeRepo('repo-a', [upd])]));
+  check('Version + Alpine in EINER Zeile', gu.length === 1 && /→ 26\.16\.0-alpine3\.24, Alpine 3\.24 → 3\.25 verfügbar/.test(gu[0]?.text ?? ''), gu[0]?.text);
+  const cur = { ...fakeImage('node:26.15.0-alpine3.25', 0, 0, ['Dockerfile']), updateAvailable: true, newestSameMajor: '26.16.0-alpine3.25', eligibility: 'eligible' as const, alpineUpdate: null };
+  const gc = classifyPriority(fakeReport([fakeRepo('repo-a', [cur])]));
+  check('Version neuer, Alpine aktuell bestätigt', /→ 26\.16\.0-alpine3\.25, Alpine 3\.25 aktuell/.test(gc[0]?.text ?? ''), gc[0]?.text);
+
+  process.stdout.write(ok ? './ priority-test PASS\n' : '✗ priority-test FAIL\n');
   return ok ? 0 : 1;
 }
 
@@ -893,8 +985,15 @@ function digestTest(): number {
       mutated
     );
     check('Empfehlung ohne alles: ehrlich, kein Handlungsdruck', /keine neuere Version/.test(nothing) && !/Pin auf neueren/.test(nothing), nothing);
-    const line = imageVulnLines([{ repo: 'demo', image: ref, high: 6, critical: 0, digestChanged: false }]).find((l) => l.includes('•')) ?? '';
+    const line = tgImageLine({ image: ref, high: 6, critical: 0, digestChanged: false });
     check('Telegram-Zeile ≤ 120 Zeichen', line.length > 0 && line.length <= 120, `${line.length} Zeichen`);
+    // Telegram darf nie zum Pin raten, wenn es keinen neueren Tag gibt (Owner-Feedback 2026-12-11).
+    const tgNothing = tgImageLine({ image: 'node:26.15.0-alpine3.25', high: 22, critical: 0, digestChanged: false, updateAvailable: false  });
+    check('Telegram: kein neuerer Tag → kein Pin-Rat', /kein neuerer Tag/.test(tgNothing) && !/Pin auf neueren/.test(tgNothing) && !/Rebuild hilft nicht/.test(tgNothing), tgNothing);
+    const tgNewer = tgImageLine({ image: 'node:22.23.5-slim', high: 57, critical: 2, digestChanged: false, updateAvailable: true  });
+    check('Telegram: neuerer Tag → Pin-Rat', /Pin auf neueren Tag erhöhen/.test(tgNewer), tgNewer);
+    const tgLong = tgImageLine({ image: 'pgvector/pgvector:1.0.0-pg17-bookworm@sha256:0a878d7e36210c23fc5a08d526a399a0c27726ac33e739e3dbfc78f5dea106ba', high: 126, critical: 4, digestChanged: false, updateAvailable: false  });
+    check('Telegram: Digest gekürzt, [H/C] nicht abgeschnitten', /@sha256:0a878d7e…/.test(tgLong) && /\[H126\/C4\]/.test(tgLong) && tgLong.length <= 120, tgLong);
   } finally {
     fs.rmSync(fakeDir, { recursive: true, force: true });
   }
@@ -1023,6 +1122,16 @@ async function releaseVersionTest(): Promise<number> {
     }
   );
   check('(f) Fetch-Fehler → latestRelease null, kein Throw', broken.latestRelease === null && broken.newerThanTag === false, broken.note ?? '—');
+  // (h) v1.9.2: GitHub 404 (Docker-Hub-Namespace ≠ GitHub-Repo) → still übersprungen, kein "fehlgeschlagen"
+  const notFound = await upstreamReleaseCheck(
+    { base: 'isokoliuk/mcp-searxng', currentTag: '1.0.0', registry: 'docker-hub' },
+    {
+      fetchReleases: async () => {
+        throw Object.assign(new Error('GET /repos/isokoliuk/mcp-searxng/releases → 404'), { status: 404 });
+      },
+    }
+  );
+  check('(h) GitHub 404 → still übersprungen, keine Fehlerzeile', notFound.newerThanTag === false && /404.*übersprungen/.test(notFound.note ?? '') && !/fehlgeschlagen/.test(notFound.note ?? ''), notFound.note ?? '—');
   check('(f) Mapping aquasec/trivy → aquasecurity/trivy', upstreamRepoFor('aquasec/trivy') === 'aquasecurity/trivy');
 
   // (g) Report-Text: Registry aktuell + Release ohne Image ≠ "aktuell"
@@ -1244,20 +1353,20 @@ function imageVulnsTest(): number {  let ok = true;  const check = (label: strin
   };
   const manyNovel = novelImageVulns(manyReport, { prs: {} });
   const bodyMany = telegramBody(manyReport, true, manyNovel);
-  const ivLines = imageVulnLines(manyNovel).filter((l) => l.trim().startsWith('•')).length;
+  const ivLines = bodyMany.split('\n').filter((l) => l.trim().startsWith('•')).length;
   check(
-    'telegram 🛡-Sektion vorhanden',
-    bodyMany.includes('🛡 Image-Vulns (Base-Image):') && bodyMany.includes('• img00:1.0.0 [H1/C0]')
+    'telegram ⏳-Block vorhanden',
+    bodyMany.includes('⏳ Noch nicht fixbar') && bodyMany.includes('• *repo-many*: img00:1.0.0 [H1/C0]')
   );
-  check(`telegram cap ${IMAGE_VULN_TELEGRAM_MAX_LINES} Zeilen`, ivLines === IMAGE_VULN_TELEGRAM_MAX_LINES);
+  check(`telegram cap ${PRIORITY_TELEGRAM_MAX_LINES} Zeilen`, ivLines === PRIORITY_TELEGRAM_MAX_LINES);
   check(
     'telegram Bild-Zeilen gekappt (16..19 fehlen)',
-    bodyMany.includes('• img14:1.0.0') && !bodyMany.includes('• img15:1.0.0') && !bodyMany.includes('• img19:1.0.0')
+    bodyMany.includes('img14:1.0.0') && !bodyMany.includes('img15:1.0.0') && !bodyMany.includes('img19:1.0.0')
   );
   check('telegram "+5 weitere (Report)"', bodyMany.includes('… +5 weitere (Report)'));
   // Novel-Regel unverändert: Body ohne novel-Einträge enthält keine 🛡-Sektion.
   const bodyNone = telegramBody(first, true, []);
-  check('telegram ohne novel → keine 🛡-Sektion', !bodyNone.includes('🛡 Image-Vulns'));
+  check('telegram ohne novel → kein ⏳-Block', !bodyNone.includes('⏳'));
 
   process.stdout.write(ok ? './ image-vulns-test PASS\n' : '✗ image-vulns-test FAIL\n');
   return ok ? 0 : 1;

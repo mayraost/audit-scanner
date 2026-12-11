@@ -3,6 +3,7 @@
 // → 4 high/critical filtern + /advisories-Crosscheck (§4) → 5 optional Fix-PR (§5)
 // → 6 report.json/report.md + .heartbeat + Telegram (§6). exit 0.
 
+import { classifyPriority, priorityMarkdownLines, priorityTelegramLines } from './priority.js';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -788,6 +789,7 @@ function renderMarkdown(report: Report): string {
     summaryLine,
     '',
   ];
+  lines.push(...priorityMarkdownLines(classifyPriority(report)));
   if (report.reminders.length > 0) {
     lines.push('## ⏰ Offene CVEs (Fix-PR wartet)', '');
     for (const rem of report.reminders) {
@@ -925,8 +927,24 @@ export function digestPinStatusText(
   if (f.tagMutated) {
     parts.push(`⚠️ Tag mutiert (${shortDigest(f.pinnedDigest)} → ${shortDigest(f.digest)})`);
   }
-  if (f.variantDrift) parts.push(`variant drift: ${f.variantDrift}`);
+  if (f.variantDrift) parts.push(`OS-Basis-Variante verfügbar: ${f.variantDrift}`);
   return parts.join(' · ');
+}
+
+/**
+ * v1.9.2: Alpine-Variantenhinweis (`Alpine 3.24 → 3.25 verfügbar` / `Alpine 3.25 aktuell`).
+ * null = Tag ohne Alpine-Variante. `confirm=false` unterdrückt die „aktuell"-Bestätigung.
+ */
+export function alpineNote(
+  f: Pick<ImageFinding, 'current' | 'alpineUpdate' | 'alpineEligibility' | 'alpineAgeDays'>,
+  confirm = true
+): string | null {
+  const cur = /alpine(\d+\.\d+)/i.exec(f.current)?.[1];
+  if (!cur || f.alpineUpdate === undefined) return null;
+  if (f.alpineUpdate === null) return confirm ? `Alpine ${cur} aktuell` : null;
+  const next = /alpine(\d+\.\d+)/i.exec(f.alpineUpdate)?.[1] ?? '?';
+  const young = f.alpineEligibility === 'too-young' ? ` (zu jung, ${f.alpineAgeDays ?? '?'}d)` : '';
+  return `Alpine ${cur} → ${next} verfügbar${young}`;
 }
 
 /** 🐳-Sektion je Repo (Report-MD): nur Images mit vulns/update/note. */
@@ -951,7 +969,7 @@ function imageTable(images: ImageFinding[]): string {
         f.eligibility === 'too-young'
           ? `⏳ update verfügbar, aber ${f.eligibilityLabel}`
           : `⚠️ update verfügbar${soak ? ` (${soak})` : ''}`;
-      rows.push(`| ${f.image} | ${f.current} | ${f.newestSameMajor} | ${vc} | ${status} |`);
+      rows.push(`| ${f.image} | ${f.current} | ${f.newestSameMajor} | ${vc} | ${status}${alpineNote(f) ? ` · ${alpineNote(f)}` : ''} |`);
     } else if (f.floating && f.exactPin) {
       const status =
         f.eligibility === 'too-young'
@@ -961,7 +979,7 @@ function imageTable(images: ImageFinding[]): string {
     } else if (f.variantDrift) {
       // v1.6.0: semver-gleicher Tag mit anderer OS-Basis (pg17 → pg17-trixie,
       // slim → slim-bookworm). Kein Bump/PR — nur Sichtbarkeit im Report.
-      rows.push(`| ${f.image} | ${f.current} | — | ${vc} | variant drift: ${f.variantDrift} |`);
+      rows.push(`| ${f.image} | ${f.current} | — | ${vc} | OS-Basis-Variante verfügbar: ${f.variantDrift}${alpineNote(f) ? ` · ${alpineNote(f)}` : ''} |`);
     } else if (upstreamNewerOnly(f)) {
       // v1.6.3: Registry hat nichts Neueres, das Upstream-Release schon —
       // hier KEIN "aktuell" mehr (Registry-Tags sind nicht die Release-Wahrheit).
@@ -985,7 +1003,7 @@ function imageTable(images: ImageFinding[]): string {
       rows.push(
         `| ${f.image} | ${f.current} | ${f.newestSameMajor ?? '—'} | ${vc} | ` +
           (f.pinned
-            ? `pinned, aktuell${digestPart}${releasePart}`
+            ? `pinned, aktuell${digestPart}${releasePart}${alpineNote(f) ? ` · ${alpineNote(f)}` : ''}`
             : `floating (Rebuild${f.digestChanged === true ? ' zieht neuen Digest' : ' aktualisiert'})${releasePart}`) + ' |'
       );
     }
@@ -1058,67 +1076,24 @@ async function sendTelegramFromReport(report: Report, state: State, fixPrs: bool
 }
 
 
-/** Reminder-Sektion: offene CVE-Fix-PRs + offene Pins-PRs (Alt in Tagen, kompakt). */
-function reminderLines(report: Report): string[] {
-  const lines: string[] = [];
-  for (const rem of report.reminders) {
-    lines.push(`⏰ Offene CVEs (Fix-PR wartet, Tag ${rem.ageDays}): *${rem.repo}*`);
-    for (const f of rem.findings) {
-      const ghsa = f.ghsaId ?? 'trivy-only';
-      lines.push(`  • ${ghsa} ${f.package}@${f.version} [${f.severity}]`);
-    }
-    lines.push(`  🛠 PR offen: ${rem.prUrl}`);
-    lines.push('');
-  }
-  // Pins-PRs NACH der CVE-Reminder-Sektion, eigener Zeilentyp (kein ⏰-Mix).
-  for (const rem of report.pinsReminders) {
-    const repo = report.repos.find((r) => r.name === rem.repo);
-    const hasBeta = (repo?.pins ?? []).some((p) => p.betaPin && p.pinTarget);
-    lines.push(
-      `📌 Pins-PR offen (${hasBeta ? 'floating deps + beta' : 'floating deps'}): *${rem.repo}* → ${rem.prUrl} (seit ${rem.ageDays} Tagen)`
-    );
-  }
-  if (lines.length > 0 && lines.at(-1) === '') lines.pop();
-  return lines;
+/** Telegram-Kurzform der Empfehlung — aus imageVulnAdvice abgeleitet, damit Report und Telegram nie auseinanderlaufen. */
+export function imageVulnTelegramAdvice(
+  f: Pick<
+    ImageVulnFinding,
+    'digestChanged' | 'updateAvailable' | 'upstreamLatest' | 'upstreamReleaseWithoutImage' | 'tagMutated'
+  >
+): string {
+  if (f.tagMutated) return '→ Tag mutiert, Digest-Pin prüfen';
+  if (f.digestChanged) return '→ Tag beweglich, Rebuild zieht neuen Digest';
+  if (f.updateAvailable) return '→ Pin auf neueren Tag erhöhen';
+  if (f.upstreamLatest && f.upstreamReleaseWithoutImage) return '→ Release ohne Image, abwarten';
+  // Nichts verfügbar: kein Handlungsdruck, der Befund liegt im Base-Image selbst.
+  return '→ kein neuerer Tag, CVEs im Base-Image';
 }
 
-/** Max. Zeilen in der 🛡-Sektion; Rest wird zu "… +N weitere (Report)". */
-export const IMAGE_VULN_TELEGRAM_MAX_LINES = 15;
-
-/**
- * 🛡-Sektion "Image-Vulns (Base-Image)" (v1.5.2): NUR die novel Image-Vulns
- * (neue H/C-Zahl je Repo+Image), gruppiert je Repo, gekappt auf
- * IMAGE_VULN_TELEGRAM_MAX_LINES Zeilen. Leer wenn keine novel Einträge.
- * Empfehlung je Zeile (v1.6.2) aus imageVulnAdvice — kompakt (< 120 Zeichen).
- */
-export function imageVulnLines(
-  novel: Array<
-    Pick<ImageVulnFinding, 'repo' | 'image' | 'high' | 'critical' | 'digestChanged' | 'tagMutated'>
-  >
-): string[] {
-  if (novel.length === 0) return [];
-  const lines: string[] = [];
-  let shown = 0;
-  for (const repo of [...new Set(novel.map((n) => n.repo))]) {
-    const entries = novel.filter((n) => n.repo === repo);
-    if (shown >= IMAGE_VULN_TELEGRAM_MAX_LINES) break;
-    lines.push(`*${repo}*:`);
-    for (const e of entries) {
-      if (shown >= IMAGE_VULN_TELEGRAM_MAX_LINES) break;
-      const advice = e.tagMutated === true
-        ? '→ Tag mutiert, Digest-Pin prüfen'
-        : e.digestChanged === true
-          ? '→ Tag beweglich, Rebuild zieht neuen Digest'
-          : '→ Pin auf neueren Tag erhöhen (Rebuild hilft nicht)';
-      lines.push(trim(`  • ${e.image} [H${e.high}/C${e.critical}] ${advice}`, 120));
-      shown++;
-    }
-    lines.push('');
-  }
-  const rest = novel.length - shown;
-  if (rest > 0) lines.push(`  … +${rest} weitere (Report)`);
-  while (lines.at(-1) === '') lines.pop();
-  return lines;
+/** Digest in der Anzeige kürzen (`@sha256:0a878d7e…`), damit die Zeile nicht mitten im Digest gekappt wird. */
+export function shortImageRef(image: string): string {
+  return image.replace(/@sha256:([0-9a-f]{8})[0-9a-f]+/, '@sha256:$1…');
 }
 
 /**
@@ -1154,16 +1129,18 @@ export function telegramAllClear(report: Report): string {
 export function telegramBody(
   report: Report,
   hasNewFindings: boolean,
-  novelImageVulns: Array<Pick<ImageVulnFinding, 'repo' | 'image' | 'high' | 'critical' | 'digestChanged'>> = []
+  novelImageVulns: ImageVulnFinding[] = []
 ): string {
   const lines: string[] = [];
   const totalCount = report.repos.reduce((n, r) => n + r.findings.length, 0);
   const suppressedCount = report.repos.reduce((n, r) => n + r.findings.filter(isSuppressed).length, 0);
   const withFinds = report.repos.filter((r) => r.findings.some((f) => !isSuppressed(f)));
 
-  // Reminder-Sektion IMMER zuerst (JEDEN Lauf mit offenen Fix-PRs, auch ohne neue Funde);
-  // dedupete alte Findings erscheinen NUR hier, nicht doppelt in der Finding-Sektion.
-  lines.push(...reminderLines(report));
+  // v1.9.2: Prioritäts-Blöcke 🔴 Dringend / 🟢 Nice to have / ⏳ Noch nicht fixbar
+  // (dieselbe Einstufung wie report.md, siehe priority.ts). Ersetzt Reminder-,
+  // 🐳-, Beta-, 🛡- und PR-Zeilen — jeder Befund steht genau einmal.
+  const prio = priorityTelegramLines(classifyPriority(report, { novelImageVulns }));
+  if (prio.length > 0) lines.push(prio.join('\n'));
 
   if (!hasNewFindings) {
     // Nur-Reminder-Nachricht (kurz) — keine weiteren Sektionen.
@@ -1189,106 +1166,6 @@ export function telegramBody(
   if (suppressedCount > 0) {
     lines.push(`🔇 LLM-suppressed: ${suppressedCount}/${totalCount} Funde (Details im Report „LLM-suppressed“-Sektion).`);
   }
-  // 🐳 Image-Sektion: nur relevante Einträge — Update verfügbar, floating
-  // 🐳 Image-Sektion: nur ECHTE Handlungspunkte — Update verfügbar oder floating
-  // (Pin-Enforcement/„Rebuild aktualisiert"). variantDrift (v1.6.1) ist bewusst
-  // NICHT mehr drin: semver-gleicher Tag mit anderer OS-Basis ist kein Update
-  // und war reines Rauschen (Prod-Alert 2026-11-07). Steht nur im Report.
-  // Pinned+aktuelle Images sind ebenfalls raus (→ 🛡-Sektion für CVEs).
-  // v1.6.3: upstreamNewerOnly (Release existiert, Image fehlt) ist ebenfalls
-  // KEIN Handlungspunkt → löst keinen Versand aus; wenn der Alert aber ohnehin
-  // rausgeht, bekommt das Repo seine Zeile (ehrlicher als "aktuell").
-  // v1.8.2: Digest-Pins mit neuem Tag oder Tag-Mutation sind Info-Handlungspunkte
-  // (kein Auto-PR, aber der Mensch soll es sehen).
-  const imgRepos = report.repos.filter(
-    (r) =>
-      r.images?.some(
-        (i) =>
-          !i.note &&
-          (i.updateAvailable ||
-            i.floating ||
-            upstreamNewerOnly(i) ||
-            (i.digestPinned && (i.updateAvailable || i.tagMutated)))
-      )
-  );
-  if (imgRepos.length > 0) {
-    lines.push('🐳 Image-Scan (Dockerfile/compose):');
-    for (const r of imgRepos) {
-      lines.push(`*${r.name}*:`);
-      for (const f of r.images!) {
-        // skip: unscannable (note), pinned+aktuell und reiner variantDrift —
-        // nur echte Handlungspunkte (Update/floating) plus v1.6.3 die
-        // Release-ohne-Image-Info kommen in den Alert.
-        if (
-          f.note ||
-          (!f.updateAvailable && !f.floating && !upstreamNewerOnly(f) && !(f.digestPinned && f.tagMutated))
-        ) {
-          continue;
-        }
-        const vc = `H${f.vulns.high}/C${f.vulns.critical}`;
-        // v1.8.2: Digest-Pin zuerst — dort ist der CVE-Scan bewusst aus, `vc`
-        // wäre irreführend. Mutation wiegt schwerer als ein neuer Tag.
-        if (f.digestPinned) {
-          const ref = `${f.base}:${f.current}`;
-          if (f.tagMutated) {
-            lines.push(
-              `  • ${ref} — ⚠️ Tag mutiert (${shortDigest(f.pinnedDigest)} → ${shortDigest(f.digest)})`
-            );
-          }
-          if (f.updateAvailable) {
-            lines.push(`  • ${ref} — ℹ️ digest-pinned; neuer Tag ${f.newestSameMajor} (kein Auto-PR)`);
-          }
-        } else if (f.updateAvailable && f.eligibility === 'too-young') {
-          // v1.6.0 Soaking: zu junge Kandidaten werden im Alert NICHT als Aktion
-          // gezeigt (nur Report) — Package-Poisoning-Schutz.
-          lines.push(`  • ${f.image} → ${f.newestSameMajor} ⏳ ${f.eligibilityLabel} (Report) [${vc}]`);
-        } else if (f.updateAvailable) {
-          const badge = f.eligibility === 'cve-exempt' ? ' 🔴 CVE-Fix' : '';
-          lines.push(`  • ${f.image} → ${f.newestSameMajor} ⚠️ update verfügbar${badge} [${vc}]`);
-        } else if (f.floating && f.exactPin) {
-          const badge = f.eligibility === 'too-young' ? ` ⏳ ${f.eligibilityLabel}` : '';
-          lines.push(`  • ${f.image} → pin ${f.exactPin}${badge} [${vc}]`);
-        } else if (upstreamNewerOnly(f)) {
-          // v1.6.3: NICHT "aktuell" — Release da, Image fehlt (kein Trigger).
-          lines.push(`  • ${f.image} [${vc}] — ℹ️ Release ${f.upstreamLatest} existiert, kein Image publiziert`);
-        } else {
-          lines.push(
-            `  • ${f.image} [${vc}] — ${f.pinned ? 'pinned, aktuell' : 'floating (Rebuild aktualisiert)'}`
-          );
-        }
-      }
-      if (r.auditPr?.prUrl) lines.push(`  🛠 Update-PR: ${r.auditPr.prUrl}`);
-      lines.push('');
-    }
-  }
-  // ℹ️ Beta-Kanal-Updates (v1.8.0): NUR für Pakete, die bereits auf einem
-  // Beta/RC-Kanal liegen — stabile Pakete bekommen KEINEN Beta-Hinweis. Das
-  // Ziel ist ein echtes Update (beta → beta oder beta → stable) und landet im
-  // Pins-PR. Zusätzlich muss der Kandidat die Soaking-Reife haben.
-  const betaLines: string[] = [];
-  for (const r of report.repos) {
-    const betas = (r.pins ?? []).filter(
-      (p) => p.betaPin && p.pinTarget && p.eligibility === 'eligible'
-    );
-    if (betas.length === 0) continue;
-    betaLines.push(`*${r.name}*:`);
-    for (const p of betas) {
-      const kind = p.pinTargetKind === 'stable' ? 'beta → stable' : 'beta → beta';
-      betaLines.push(`  • ${p.pkg} ${p.current} → ${p.pinTarget} (${kind}, ${p.eligibilityLabel ?? '?'})`);
-    }
-  }
-  if (betaLines.length > 0) {
-    lines.push(['ℹ️ Beta/RC-Updates (Paket bereits im Beta-Kanal):', ...betaLines].join('\n'));
-    lines.push('');
-  }
-  // 🛡 Base-Image-Vulns (v1.5.2) — SEPARAT von der 🐳-Sektion: hier landen die
-  // CVEs gepinnter+aktueller Images, die oben bewusst gefiltert werden. Nur
-  // NOVEL-Einträge (State-Register), damit kein Spam bei jedem Lauf.
-  const ivLines = imageVulnLines(novelImageVulns);
-  if (ivLines.length > 0) {
-    lines.push(['🛡 Image-Vulns (Base-Image):', ...ivLines].join('\n'));
-    lines.push('');
-  }
   // Nur echte Fehler erwähnen — skipped-Repos (z. B. kein scanbares Manifest)
   // sind normal und erzeugen sonst nur Rauschen.
   const unscannable = report.repos.filter(
@@ -1298,21 +1175,6 @@ export function telegramBody(
     lines.push('Nicht gescannt:');
     for (const r of unscannable) {
       lines.push(`  ⏭ ${r.name}: ${r.status}${r.note ? ` (${trim(r.note, 60)})` : ''}`);
-    }
-  }
-  // PR-Übersicht: High/Critical zuerst (Quick-Merge).
-  for (const r of report.repos) {
-    if (r.highPr?.status === 'created' || r.highPr?.status === 'updated') {
-      const state = r.highPr.status === 'created' ? 'neu' : 'aktualisiert';
-      lines.push(`🚨 High/Critical-PR (${state}): *${r.name}* → ${r.highPr.prUrl}`);
-    }
-  }
-  for (const r of report.repos) {
-    if (r.auditPr?.status === 'created') lines.push(`📌 Update-PR (neu): *${r.name}* → ${r.auditPr.prUrl}`);
-  }
-  for (const r of report.repos) {
-    for (const pr of [r.highPr, r.auditPr]) {
-      if (pr?.status === 'failed') lines.push(`⚠️ *${r.name}* ${pr.branch}: ${trim(pr.note ?? '?', 160)}`);
     }
   }
   return lines.join('\n\n');

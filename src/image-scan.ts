@@ -66,6 +66,15 @@ export interface ImageFinding {
    * Wechsel ist ein Risiko, keine Update-Empfehlung. null = kein Drift.
    */
   variantDrift?: string | null;
+  /**
+   * v1.9.2: neuere Alpine-Minor desselben Tags (z. B. `26.15.0-alpine3.24` →
+   * `26.15.0-alpine3.25`), null = gepinnte Alpine-Variante ist die neueste,
+   * undefined = Tag hat keine Alpine-Variante. Report-only (kein Auto-PR).
+   */
+  alpineUpdate?: string | null;
+  /** v1.9.2: Soaking-Status der Alpine-Variante (wie beim Versions-Update). */
+  alpineEligibility?: Eligibility;
+  alpineAgeDays?: number | null;
   /** Skip-/Hinweis-Grund (private, latest, Variable, 404 …). */
   note?: string;
   /** v1.6.0: Publish-Datum des Kandidaten (Soaking), null = unbekannt. */
@@ -539,6 +548,38 @@ export function newestSameMajorTag(currentTag: string, tags: string[]): string |
  * z. B. `pg17` → `pg17-trixie`, `slim` → `slim-trixie`) hat. Report-only —
  * kein Bump, kein PR. null, wenn kein solcher Tag existiert.
  */
+export function alpineOf(tag: string): [number, number] | null {
+  const m = /alpine(\d+)\.(\d+)/i.exec(tag);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+function alpineCmp(a: [number, number], b: [number, number]): number {
+  return a[0] - b[0] || a[1] - b[1];
+}
+
+/**
+ * v1.9.2: neuere Alpine-Minor desselben Tags. Gleiche Nicht-Alpine-Variante
+ * (`-alpine3.24` → `-alpine3.25`), Version >= current. Bevorzugt die höchste
+ * Alpine, bei Gleichstand die höchste Version. null = keine neuere Alpine.
+ */
+export function newestAlpineVariant(currentTag: string, tags: string[]): string | null {
+  const curAlpine = alpineOf(currentTag);
+  const cur = tagSemantics(currentTag);
+  if (!curAlpine || !cur.valid || cur.prerelease || cur.major === null) return null;
+  const strip = (v: string): string => v.replace(/alpine\d+\.\d+/i, 'alpine');
+  const curVer = coerceTag(currentTag);
+  const cand = tags
+    .map((t) => ({ tag: t, sem: tagSemantics(t), ver: coerceTag(t), al: alpineOf(t) }))
+    .filter(
+      (c) =>
+        c.al !== null && alpineCmp(c.al, curAlpine) > 0 && c.sem.valid && !c.sem.prerelease &&
+        c.sem.major === cur.major && c.sem.comps === cur.comps && !semver.lt(c.ver, curVer) &&
+        strip(c.sem.variant) === strip(cur.variant)
+    )
+    .sort((a, b) => alpineCmp(a.al!, b.al!) || semver.compare(a.ver, b.ver));
+  return cand.at(-1)?.tag ?? null;
+}
+
 export function variantDriftTag(currentTag: string, tags: string[]): string | null {
   const cur = tagSemantics(currentTag);
   if (!cur.valid || cur.prerelease || cur.major === null) return null;
@@ -552,7 +593,10 @@ export function variantDriftTag(currentTag: string, tags: string[]): string | nu
         // Der variantenlose Tag (z. B. `26.13.0`) ist KEIN Drift — das ist
         // derselbe Stand ohne OS-Suffix, kein alternatives Base-Image.
         c.sem.variant !== '' &&
-        c.sem.comps === cur.comps && semver.eq(c.ver, curVer)
+        c.sem.comps === cur.comps && semver.eq(c.ver, curVer) &&
+        // v1.9.2: eine ÄLTERE Alpine-Minor ist kein Drift (Pin alpine3.25 vs.
+        // Tag alpine3.24 war irreführend) — nur gleich/neuer bzw. andere Distro.
+        !((): boolean => { const a = alpineOf(c.tag); const b = alpineOf(currentTag); return a !== null && b !== null && alpineCmp(a, b) < 0; })()
     )
     .sort((a, b) => {
       // Stabil & relevant: gleiche Linux-Distri-Familie zuerst
@@ -746,6 +790,8 @@ export async function scanRepoImages(
     // Variant-Drift (v1.6.0): semver-gleicher Tag mit anderer OS-/Variant-Basis
     // (z. B. pg17 → pg17-trixie) → report-only Marker, KEIN Bump, KEIN PR.
     f.variantDrift = variantDriftTag(f.current, tags);
+  await applyAlpineInfo(f, tags);
+    await applyAlpineInfo(f, tags);
     if (f.pinned && newest && strictlyNewer(f.current, newest)) {
       f.updateAvailable = true;
       // Soaking (v1.6.0): PR nur, wenn der Ziel-Tag die Mindest-Reife hat.
@@ -857,6 +903,18 @@ export function digestPinVerdict(
  * Der CVE-Scan läuft vorher im Aufrufer (Digest unveränderlich, aber nicht
  * unbedenklich).
  */
+/** v1.9.2: Alpine-Variantenupdate + Soaking (gleiche Regel wie Versions-Updates, report-only). */
+async function applyAlpineInfo(f: ImageFinding, tags: string[]): Promise<void> {
+  if (alpineOf(f.current) === null) return;
+  const next = newestAlpineVariant(f.current, tags);
+  f.alpineUpdate = next;
+  if (next === null) return;
+  const age = await imagePublishedAt(f.base, next, f.registry);
+  const el = updateEligibility({ variantChange: false, publishedAt: age.publishedAt, cveFix: false });
+  f.alpineEligibility = el.eligibility;
+  f.alpineAgeDays = el.ageDays;
+}
+
 async function trackDigestPinnedFinding(f: ImageFinding): Promise<void> {
   const cur = await imageDigest(f.base, f.current, f.registry);
   f.digest = cur.digest;
