@@ -895,6 +895,13 @@ function digestTest(): number {
     check('Empfehlung ohne alles: ehrlich, kein Handlungsdruck', /keine neuere Version/.test(nothing) && !/Pin auf neueren/.test(nothing), nothing);
     const line = imageVulnLines([{ repo: 'demo', image: ref, high: 6, critical: 0, digestChanged: false }]).find((l) => l.includes('•')) ?? '';
     check('Telegram-Zeile ≤ 120 Zeichen', line.length > 0 && line.length <= 120, `${line.length} Zeichen`);
+    // Telegram darf nie zum Pin raten, wenn es keinen neueren Tag gibt (Owner-Feedback 2026-12-11).
+    const tgNothing = imageVulnLines([{ repo: 'demo', image: 'node:26.15.0-alpine3.25', high: 22, critical: 0, digestChanged: false, updateAvailable: false }]).find((l) => l.includes('•')) ?? '';
+    check('Telegram: kein neuerer Tag → kein Pin-Rat', /kein neuerer Tag/.test(tgNothing) && !/Pin auf neueren/.test(tgNothing) && !/Rebuild hilft nicht/.test(tgNothing), tgNothing);
+    const tgNewer = imageVulnLines([{ repo: 'demo', image: 'node:22.23.5-slim', high: 57, critical: 2, digestChanged: false, updateAvailable: true }]).find((l) => l.includes('•')) ?? '';
+    check('Telegram: neuerer Tag → Pin-Rat', /Pin auf neueren Tag erhöhen/.test(tgNewer), tgNewer);
+    const tgLong = imageVulnLines([{ repo: 'demo', image: 'pgvector/pgvector:1.0.0-pg17-bookworm@sha256:0a878d7e36210c23fc5a08d526a399a0c27726ac33e739e3dbfc78f5dea106ba', high: 126, critical: 4, digestChanged: false, updateAvailable: false }]).find((l) => l.includes('•')) ?? '';
+    check('Telegram: Digest gekürzt, [H/C] nicht abgeschnitten', /@sha256:0a878d7e…/.test(tgLong) && /\[H126\/C4\]/.test(tgLong) && tgLong.length <= 120, tgLong);
   } finally {
     fs.rmSync(fakeDir, { recursive: true, force: true });
   }

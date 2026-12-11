@@ -1,6 +1,6 @@
 # audit-scanner
 
-![Version](https://img.shields.io/badge/version-1.9.1-blue)
+![Version](https://img.shields.io/badge/version-1.9.2-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A524%20%2F%2026.15.0-brightgreen)
 ![Trivy](https://img.shields.io/badge/trivy-0.77.0-informational)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7.x%2Fstrict-blue)
@@ -708,6 +708,7 @@ Kompakte Release-Historie (git history; Version in package.json):
 | v1.8.1 | Crash-Resilienz: Wrapper wiederholt native V8-Abbrüche (rc 133/134/139) genau einmal, solange kein Report geschrieben wurde; `--report-on-fatalerror`; RSS-Peak im Log; Alarm-Hinweis 26 h statt 48 h; Branch-ohne-PR-Crash-Rest wird neu aufgesetzt (Pins/Fix/Image) |
 | v1.8.2 | Image-Scan-Fixes: Digest-Pins (`tag@sha256:…`) werden wieder getrackt (Tag-Freshness + Tag-Mutation + CVE-Scan, weiter kein Auto-PR) statt übersprungen; „Release ohne Image" ist an die belastbare Registry-Probe gebunden (`upstreamReleaseWithoutImage`, HTTP-2xx = vorhanden, Retry bei transienten Fehlern) — behebt den täglichen trivy-False-Positive |
 | v1.9.0 | Feste Update-Branches `high-audit-updates` (High/Critical) und `audit-updates` statt datierter Branches: täglich Default-Branch reinmergen, Updates anhängen, `update-branch-test` |
+| v1.9.2 | Telegram-🛡-Sektion nutzt dieselbe Empfehlung wie der Report (`imageVulnTelegramAdvice`): kein „Pin auf neueren Tag erhöhen (Rebuild hilft nicht)" mehr, wenn es keinen neueren Tag gibt („kein neuerer Tag, CVEs im Base-Image"); Digest-Refs werden gekürzt (`@sha256:0a878d7e…`), `[H/C]` wird nicht mehr abgeschnitten; `digest-test` deckt es ab |
 
 ## Tests & Sicherheit
 

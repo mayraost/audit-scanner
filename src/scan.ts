@@ -1091,9 +1091,32 @@ export const IMAGE_VULN_TELEGRAM_MAX_LINES = 15;
  * IMAGE_VULN_TELEGRAM_MAX_LINES Zeilen. Leer wenn keine novel Einträge.
  * Empfehlung je Zeile (v1.6.2) aus imageVulnAdvice — kompakt (< 120 Zeichen).
  */
+/** Telegram-Kurzform der Empfehlung — aus imageVulnAdvice abgeleitet, damit Report und Telegram nie auseinanderlaufen. */
+export function imageVulnTelegramAdvice(
+  f: Pick<
+    ImageVulnFinding,
+    'digestChanged' | 'updateAvailable' | 'upstreamLatest' | 'upstreamReleaseWithoutImage' | 'tagMutated'
+  >
+): string {
+  if (f.tagMutated) return '→ Tag mutiert, Digest-Pin prüfen';
+  if (f.digestChanged) return '→ Tag beweglich, Rebuild zieht neuen Digest';
+  if (f.updateAvailable) return '→ Pin auf neueren Tag erhöhen';
+  if (f.upstreamLatest && f.upstreamReleaseWithoutImage) return '→ Release ohne Image, abwarten';
+  // Nichts verfügbar: kein Handlungsdruck, der Befund liegt im Base-Image selbst.
+  return '→ kein neuerer Tag, CVEs im Base-Image';
+}
+
+/** Digest in der Anzeige kürzen (`@sha256:0a878d7e…`), damit die Zeile nicht mitten im Digest gekappt wird. */
+function shortImageRef(image: string): string {
+  return image.replace(/@sha256:([0-9a-f]{8})[0-9a-f]+/, '@sha256:$1…');
+}
+
 export function imageVulnLines(
   novel: Array<
-    Pick<ImageVulnFinding, 'repo' | 'image' | 'high' | 'critical' | 'digestChanged' | 'tagMutated'>
+    Pick<
+      ImageVulnFinding,
+      'repo' | 'image' | 'high' | 'critical' | 'digestChanged' | 'tagMutated' | 'updateAvailable' | 'upstreamLatest' | 'upstreamReleaseWithoutImage'
+    >
   >
 ): string[] {
   if (novel.length === 0) return [];
@@ -1105,12 +1128,7 @@ export function imageVulnLines(
     lines.push(`*${repo}*:`);
     for (const e of entries) {
       if (shown >= IMAGE_VULN_TELEGRAM_MAX_LINES) break;
-      const advice = e.tagMutated === true
-        ? '→ Tag mutiert, Digest-Pin prüfen'
-        : e.digestChanged === true
-          ? '→ Tag beweglich, Rebuild zieht neuen Digest'
-          : '→ Pin auf neueren Tag erhöhen (Rebuild hilft nicht)';
-      lines.push(trim(`  • ${e.image} [H${e.high}/C${e.critical}] ${advice}`, 120));
+      lines.push(trim(`  • ${shortImageRef(e.image)} [H${e.high}/C${e.critical}] ${imageVulnTelegramAdvice(e)}`, 120));
       shown++;
     }
     lines.push('');
@@ -1154,7 +1172,12 @@ export function telegramAllClear(report: Report): string {
 export function telegramBody(
   report: Report,
   hasNewFindings: boolean,
-  novelImageVulns: Array<Pick<ImageVulnFinding, 'repo' | 'image' | 'high' | 'critical' | 'digestChanged'>> = []
+  novelImageVulns: Array<
+    Pick<
+      ImageVulnFinding,
+      'repo' | 'image' | 'high' | 'critical' | 'digestChanged' | 'tagMutated' | 'updateAvailable' | 'upstreamLatest' | 'upstreamReleaseWithoutImage'
+    >
+  > = []
 ): string {
   const lines: string[] = [];
   const totalCount = report.repos.reduce((n, r) => n + r.findings.length, 0);
