@@ -2,14 +2,16 @@
 //   🔴 Dringend mergen   — High/Critical-PR, offene CVE-Fix-PRs, Critical-Image mit
 //                          neuerem Tag, Tag-Mutation (Supply-Chain), blockierte Branches
 //   🟢 Nice to have      — fixbar, aber nicht eilig (Update-/Pins-PR, Beta, Renovate, Image-Updates)
+//   ⚪ Low prio          — Renovate-Vorschläge (eigener Branch `renovate-audit-updates`)
 //   ⏳ Noch nicht fixbar — aktuell keine Aktion möglich (kein neuerer Tag, Soaking, Release ohne Image)
 // Rein deterministisch, keine IO. Identische Befunde über mehrere Repos werden
 // zu EINER Gruppe zusammengefasst.
 import type { ImageVulnFinding, Report } from './scan.js';
 import { alpineNote, imageVulnTelegramAdvice, shortImageRef, upstreamNewerOnly } from './scan.js';
 import { soakingMinAgeDays } from './soaking.js';
+import { RENOVATE_BRANCH } from './update-branch.js';
 
-export type Bucket = 'urgent' | 'nice' | 'waiting';
+export type Bucket = 'urgent' | 'nice' | 'low' | 'waiting';
 
 export interface PriorityGroup {
   bucket: Bucket;
@@ -26,9 +28,10 @@ const REPO_NAMES_SHOWN = 4;
 const TITLES: Record<Bucket, string> = {
   urgent: '🔴 Dringend mergen',
   nice: '🟢 Nice to have',
+  low: '⚪ Low prio (Renovate, eigener Branch)',
   waiting: '⏳ Noch nicht fixbar (nichts zu tun, nur beobachten)',
 };
-const ORDER: Bucket[] = ['urgent', 'nice', 'waiting'];
+const ORDER: Bucket[] = ['urgent', 'nice', 'low', 'waiting'];
 
 function trimTo(s: string, max: number): string {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
@@ -91,6 +94,14 @@ export function classifyPriority(
     }
   }
   for (const r of report.repos) {
+    const rp = r.renovatePr;
+    if (rp?.prUrl && ['created', 'updated', 'exists'].includes(rp.status) && !seenUrls.has(rp.prUrl)) {
+      seenUrls.add(rp.prUrl);
+      const st = rp.status === 'created' ? 'neu' : rp.status === 'updated' ? 'aktualisiert' : 'offen';
+      add('low', r.name, `Renovate-PR (${st}, ${rp.bumped?.length ?? '?'} Updates)`, rp.prUrl);
+    }
+  }
+  for (const r of report.repos) {
     const ap = r.auditPr;
     if (ap?.prUrl && ['created', 'updated', 'exists'].includes(ap.status) && !seenUrls.has(ap.prUrl)) {
       seenUrls.add(ap.prUrl);
@@ -101,7 +112,8 @@ export function classifyPriority(
   for (const rem of report.pinsReminders) {
     if (seenUrls.has(rem.prUrl)) continue;
     seenUrls.add(rem.prUrl);
-    add('nice', rem.repo, `Pins-PR offen seit ${rem.ageDays}d`, rem.prUrl);
+    const rnv = rem.branch === RENOVATE_BRANCH;
+    add(rnv ? 'low' : 'nice', rem.repo, `${rnv ? 'Renovate' : 'Pins'}-PR offen seit ${rem.ageDays}d`, rem.prUrl);
   }
 
   // --- Images ---
@@ -180,8 +192,19 @@ export function classifyPriority(
       }
     }
   }
-  if ((report.summary.renovateUpdates ?? 0) > 0) {
-    add('nice', null, `Renovate-Vorschläge: ${report.summary.renovateUpdates} (Details im Report)`);
+  // Renovate (v1.9.3): je Repo sichtbar. PR-fähig = Minor/Patch (Major nur Report).
+  for (const r of report.repos) {
+    const rnv = (r.pins ?? []).filter((p) => p.source === 'renovate');
+    if (rnv.length === 0) continue;
+    const majors = rnv.filter((p) => p.majorOrBreaking);
+    const rest = rnv.filter((p) => !p.majorOrBreaking);
+    const young = rest.filter((p) => p.eligibility === 'too-young').length;
+    const ready = rest.length - young;
+    const parts: string[] = [];
+    if (ready > 0) parts.push(`${ready} Minor/Patch`);
+    if (young > 0) parts.push(`${young} zu jung`);
+    if (majors.length > 0) parts.push(`${majors.length} Major (nur Report)`);
+    add('low', r.name, `Renovate-Vorschläge: ${parts.join(', ')}`);
   }
   return out;
 }

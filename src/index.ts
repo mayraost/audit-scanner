@@ -672,6 +672,17 @@ function priorityTest(): number {
   const gc = classifyPriority(fakeReport([fakeRepo('repo-a', [cur])]));
   check('Version neuer, Alpine aktuell bestätigt', /→ 26\.16\.0-alpine3\.25, Alpine 3\.25 aktuell/.test(gc[0]?.text ?? ''), gc[0]?.text);
 
+  // v1.9.3: Renovate → ⚪ Low prio, je Repo sichtbar, Major getrennt; Alpine→Debian ist kein Drift
+  const rp = (pkg: string, major: boolean, young = false) => ({ pkg, current: '1.0.0', latest: '2.0.0', section: 'dependencies' as const, manifestPath: 'package.json', severity: 'info' as const, source: 'renovate' as const, majorOrBreaking: major, eligibility: young ? ('too-young' as const) : ('eligible' as const) });
+  const rr = { ...fakeRepo('repo-r', []), pins: [rp('a', false), rp('b', false), rp('c', false, true), rp('d', true)], renovatePr: { status: 'created' as const, prUrl: 'https://github.com/mayraost/repo-r/pull/9', branch: 'renovate-audit-updates', bumped: ['a', 'b'] } };
+  const gr = classifyPriority(fakeReport([rr]));
+  check('⚪ Renovate-PR in Low prio', gr.some((g) => g.bucket === 'low' && /Renovate-PR \(neu, 2 Updates\)/.test(g.text) && g.url?.endsWith('/pull/9')), JSON.stringify(gr));
+  check('⚪ Renovate je Repo: 2 Minor/Patch, 1 zu jung, 1 Major', gr.some((g) => g.bucket === 'low' && /2 Minor\/Patch, 1 zu jung, 1 Major \(nur Report\)/.test(g.text)), JSON.stringify(gr.map((g) => g.text)));
+  const tr = telegramBody(fakeReport([rr]), true, []);
+  check('⚪ Telegram: Low-prio-Block nach 🟢, vor ⏳', /⚪ Low prio/.test(tr) && !/🔴/.test(tr), tr);
+  check('variantDrift: alpine → bookworm ist kein Drift', variantDriftTag('26.15.0-alpine3.25', ['26.15.0-alpine3.25', '26.15.0-bookworm', '26.15.0-bookworm-slim']) === null);
+  check('variantDrift: slim → slim-trixie bleibt Drift', variantDriftTag('22.23.5-slim', ['22.23.5-slim', '22.23.5-bookworm-slim']) !== null);
+
   process.stdout.write(ok ? './ priority-test PASS\n' : '✗ priority-test FAIL\n');
   return ok ? 0 : 1;
 }
