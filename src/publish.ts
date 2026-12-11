@@ -74,6 +74,15 @@ export function isNpmManifest(manifestPath: string): boolean {
   return /(^|\/)package\.json$/.test(manifestPath);
 }
 
+/**
+ * Renovate-Fund PR-fähig? Nur `dependencies`/`devDependencies` in einer
+ * package.json — `overrides`, `engines`, `packageManager` u. ä. stehen nicht
+ * in diesen Sektionen (applyPins fand sie nie → „keine anwendbaren Updates“).
+ */
+export function isRenovatePrable(p: { manifestPath: string; depType?: string }): boolean {
+  return isNpmManifest(p.manifestPath) && (p.depType === undefined || p.depType === 'dependencies' || p.depType === 'devDependencies');
+}
+
 export async function publishUpdates(
   repo: RepoInfo,
   plan: PublishPlan,
@@ -89,7 +98,7 @@ export async function publishUpdates(
   const auditParts: Array<() => Promise<ApplyResult>> = [];
   // v1.9.3: Renovate-Vorschläge (Low-Prio) in eigenem Branch/PR, Floating-/Beta-Pins bleiben im Audit-PR.
   // Nur npm-`package.json`: andere Renovate-Manager (compose, pnpm-workspace, …) sind report-only.
-  const renovatePins = plan.pins.filter((p) => p.source === 'renovate' && isNpmManifest(p.manifestPath));
+  const renovatePins = plan.pins.filter((p) => p.source === 'renovate' && isRenovatePrable(p));
   const auditPins = plan.pins.filter((p) => p.source !== 'renovate');
   if (auditPins.length > 0) {
     auditParts.push(() => applyPins(repo, AUDIT_BRANCH, auditPins, { ...pinDeps(), ...deps.files }));
