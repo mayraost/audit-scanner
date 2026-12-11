@@ -646,7 +646,7 @@ function priorityTest(): number {
   check('🔴 High/Critical-PR', has('urgent', /High\/Critical-PR \(neu\)/));
   check('🔴 Critical-Image mit neuerem Tag', has('urgent', /node:22\.23\.5-slim \[H57\/C2\] → Pin auf neueren Tag/));
   check('🟢 Update-PR', has('nice', /Update-PR/));
-  check('🟢 Alpine 3.24 → 3.25 verfügbar', has('nice', /alpine3\.24 \[H0\/C0\] Alpine 3\.24 → 3\.25 verfügbar/));
+  check('🟢 Alpine 3.24 → 3.25 verfügbar, ohne [H0/C0]-Rauschen', has('nice', /alpine3\.24 Alpine 3\.24 → 3\.25 verfügbar/) && !has('nice', /\[H0\/C0\]/));
   check('⏳ zu jung mit "reif ab"', has('waiting', /postgres:17\.9-alpine3\.23.*zu jung \(1d\), reif ab 2026-12-13/), JSON.stringify(gm.filter((g) => g.bucket === 'waiting').map((g) => g.text)));
   const tm = telegramBody(mixed, true, mixed.imageVulnFindings);
   check('Reihenfolge 🔴 → 🟢 → ⏳', tm.indexOf('🔴') >= 0 && tm.indexOf('🔴') < tm.indexOf('🟢') && tm.indexOf('🟢') < tm.indexOf('⏳'), tm);

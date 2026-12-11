@@ -58,7 +58,8 @@ export function classifyPriority(
   };
   const seenUrls = new Set<string>();
   const min = soakingMinAgeDays();
-  const vc = (h: number, c: number): string => `[H${h}/C${c}]`;
+  // Mit führendem Leerzeichen; bei H0/C0 leer (kein Rauschen im Telegram).
+  const vc = (h: number, c: number): string => (h === 0 && c === 0 ? '' : ` [H${h}/C${c}]`);
   const youngText = (what: string, tag: string | null | undefined, age: number | null | undefined): string => {
     const mature = matureOn(report.generatedAt, age, min);
     return `${what} → ${tag ?? '?'} zu jung (${age ?? '?'}d)${mature ? `, reif ab ${mature}` : ''}`;
@@ -112,7 +113,7 @@ export function classifyPriority(
   for (const f of report.imageVulnFindings) {
     const img = imgOf(f.repo, f.image);
     const young = img?.eligibility === 'too-young';
-    const label = `${shortImageRef(f.image)} ${vc(f.high, f.critical)}`;
+    const label = `${shortImageRef(f.image)}${vc(f.high, f.critical)}`;
     if (f.tagMutated) {
       add('urgent', f.repo, `${label} Tag mutiert, Digest-Pin prüfen (Supply-Chain)`);
       done.add(`${f.repo}|${f.image}`);
@@ -133,7 +134,7 @@ export function classifyPriority(
   for (const f of opts.novelImageVulns ?? report.imageVulnFindings) {
     if (done.has(`${f.repo}|${f.image}`)) continue;
     const img = imgOf(f.repo, f.image);
-    const label = `${shortImageRef(f.image)} ${vc(f.high, f.critical)}`;
+    const label = `${shortImageRef(f.image)}${vc(f.high, f.critical)}`;
     if (f.updateAvailable && img?.eligibility === 'too-young') {
       add('waiting', f.repo, youngText(label, img.newestSameMajor, img.ageDays) + an(img, false));
     } else if (f.updateAvailable || f.digestChanged) {
@@ -147,7 +148,7 @@ export function classifyPriority(
   for (const r of report.repos) {
     for (const i of r.images ?? []) {
       if (i.note || done.has(`${r.name}|${i.image}`)) continue;
-      const label = `${shortImageRef(i.image)} ${vc(i.vulns.high, i.vulns.critical)}`;
+      const label = `${shortImageRef(i.image)}${vc(i.vulns.high, i.vulns.critical)}`;
       if (i.updateAvailable && i.eligibility === 'too-young') {
         add('waiting', r.name, youngText(label, i.newestSameMajor, i.ageDays) + an(i, false));
       } else if (i.updateAvailable && i.digestPinned) {
