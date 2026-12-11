@@ -43,6 +43,7 @@ import {
 } from './state.js';
 import { sendTelegramReport } from './telegram.js';
 import { llmEnabled, triageFindings, type TriageDecision, type TriageInput } from './llm.js';
+import { newerTooYoungNote } from './pinning.js';
 import { eligibilityBadge } from './soaking.js';
 
 const execFileP = promisify(execFile);
@@ -867,9 +868,11 @@ function renderMarkdown(report: Report): string {
 function pinningTable(pins: PinFinding[]): string {
   const rows = pins.map((p) => {
     // v1.6.0/v1.8.0: Soaking-Status (reif / zu jung) + Beta-Kanal-Ziel.
-    const soak = p.eligibility
+    // v1.9.6: Soaking-Fallback → Ziel + Hinweis auf neuere zu junge Version.
+    const tyNote = newerTooYoungNote(p);
+    const soak = (p.eligibility
       ? eligibilityBadge({ eligibility: p.eligibility, ageDays: p.ageDays ?? null, label: p.eligibilityLabel ?? '' })
-      : '—';
+      : '—') + (tyNote ? ` (Fallback: ${p.pinTarget}; ${tyNote})` : '');
     // v1.8.0: Beta-Kanal hat ein echtes Ziel — beta → beta oder beta → stable.
     const betaTarget = p.betaPin && p.pinTarget ? p.pinTarget : p.prereleaseHint ?? null;
     const beta = betaTarget
@@ -985,7 +988,7 @@ function imageTable(images: ImageFinding[]): string {
       const status =
         f.eligibility === 'too-young'
           ? `⏳ update verfügbar, aber ${f.eligibilityLabel}`
-          : `⚠️ update verfügbar${soak ? ` (${soak})` : ''}`;
+          : `⚠️ update verfügbar${soak ? ` (${soak})` : ''}${f.newerTooYoung ? ` (Fallback; ${f.newerTooYoung.tag} zu jung${f.newerTooYoung.matureOn ? `, reif ab ${f.newerTooYoung.matureOn}` : ''})` : ''}`;
       rows.push(`| ${f.image} | ${f.current} | ${f.newestSameMajor} | ${vc} | ${status}${alpineNote(f) ? ` · ${alpineNote(f)}` : ''} |`);
     } else if (f.floating && f.exactPin) {
       const status =
