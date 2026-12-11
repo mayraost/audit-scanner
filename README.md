@@ -1,6 +1,6 @@
 # audit-scanner
 
-![Version](https://img.shields.io/badge/version-1.9.6-blue)
+![Version](https://img.shields.io/badge/version-1.9.7-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A524%20%2F%2026.15.0-brightgreen)
 ![Trivy](https://img.shields.io/badge/trivy-0.77.0-informational)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7.x%2Fstrict-blue)
@@ -714,6 +714,7 @@ Kompakte Release-Historie (git history; Version in package.json):
 | v1.9.3 | Renovate bekommt einen eigenen Low-Prio-Schritt: Vorschläge landen in eigenem Branch/PR `renovate-audit-updates` (nur Minor/Patch, Major bleibt Report; Floating-/Beta-Pins weiter in `audit-updates`), Telegram + report.md zeigen sie je Repo im Block ⚪ Low prio statt nur als Zahl. „OS-Basis-Variante verfügbar“ meldet bei Alpine-Tags keine Debian-Varianten mehr (`alpine3.25` → `bookworm` war kein Update). |
 | v1.9.5 | Renovate-PR nur für npm-`package.json` (compose/pnpm-workspace-Funde brachen `applyPins` mit „unparsable“ → nie ein PR); Kurzübersicht zählt diese als „Image/Compose/Workspace (nur Report)“. RSS-Diagnose: Peak-Zeile nennt Phase (`<repo>:tarball/trivy/images/pinning/publish`) und Heap/External/ArrayBuffers — v1.9.4 senkte den Peak im echten Lauf nicht (1134 MB unverändert). |
 | v1.9.6 | Soaking-Fallback: ist die NEUESTE Zielversion zu jung (`UPDATE_MIN_AGE_DAYS`), wird die neueste REIFE Zwischenversion (current < v < Ziel, gleicher Kanal, nicht deprecated) als PR-Ziel angeboten — npm floating/Beta (Peer-Gate läuft über den Fallback, Payload-Familie nur einheitlich), Renovate-Kandidaten (gleicher Major, fail-soft, fließen in `renovate-audit-updates`) und Image-Tags (digest-Pins weiter report-only). Report nennt „neuere Version zu jung, reif ab X“. Zu junge Packages UND Images (inkl. Alpine) erscheinen nicht mehr in Telegram/Kurzübersicht (Details bleiben in den Tabellen); ⏳ bleibt nur für „kein neuerer Tag/CVEs im Base-Image“ und „Release ohne Image“. |
+| v1.9.7 | Heap-Fix: `npmPackument` cachte das volle npm-Packument (Heap 804 MB, RSS-Peak ≈1150 MB im echten Lauf) → nur noch dist-tags/time/peerDependencies. Renovate-PR nur für `dependencies`/`devDependencies` (overrides/engines wie `dompurify`, `ws`, `node` fanden nie eine Sektion → „keine anwendbaren Updates“). |
 
 ## Tests & Sicherheit
 
