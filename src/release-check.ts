@@ -350,6 +350,13 @@ export async function upstreamReleaseCheck(
       }
     }
   } catch (err) {
+    // v1.9.2: 404 = Docker-Hub-Namespace ≠ GitHub-Repo (z. B. isokoliuk/mcp-searxng):
+    // kein Fehler, nur "kein Upstream-Repo" — still überspringen, kein Log, keine Fehlerzeile.
+    if ((err as { status?: number }).status === 404) {
+      out = { latestRelease: null, newerThanTag: false, note: `kein GitHub-Repo ${repo} (404) — übersprungen` };
+      cache.set(key, out);
+      return out;
+    }
     // Kein Abbruch: der Check ist reine Zusatzinfo zum Registry-Freshness.
     const msg = err instanceof Error ? err.message.slice(0, 120) : '?';
     log(`Upstream-Release-Check ${opts.base}: ${msg}`);
