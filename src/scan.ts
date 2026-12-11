@@ -20,7 +20,7 @@ import {
   parseIsoDateKey,
   tmpRoot,
 } from './config.js';
-import { ghBinary, ghStats } from './github.js';
+import { ghDownload, ghStats } from './github.js';
 import { fetchAdvisories, GH_ECOSYSTEM, type AdvisoryHit } from './advisories.js';
 import { loadInventory, MANIFEST_MAP, type Ecosystem, type RepoInfo } from './inventory.js';
 import type { FixFinding } from './fix-pr.js';
@@ -684,10 +684,7 @@ async function applyTriage(res: RepoResult): Promise<void> {
 
 async function downloadTarball(scanTmp: string, repo: RepoInfo): Promise<string> {
   const dest = path.join(scanTmp, `${repo.name}.tar.gz`);
-  const buf = await ghBinary(
-    `/repos/${OWNER}/${repo.name}/tarball/${repo.defaultBranch}`
-  );
-  fs.writeFileSync(dest, Buffer.from(buf));
+  await ghDownload(`/repos/${OWNER}/${repo.name}/tarball/${repo.defaultBranch}`, dest);
   const extractDir = path.join(scanTmp, `${repo.name}-src`);
   fs.mkdirSync(extractDir, { recursive: true });
   // gh-Tarball enthält EINEN Top-Level-Ordner (owner-repo-sha) — extract & locate
@@ -703,6 +700,8 @@ function trivyArgs(target: string, outPath: string): string[] {
     'fs',
     '--scanners',
     'vuln',
+    '--severity',
+    'HIGH,CRITICAL', // collectFindings() nutzt nur diese → Report (und JSON.parse) bleibt klein
     '--format',
     'json',
     '--skip-dirs',

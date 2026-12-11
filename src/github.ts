@@ -1,6 +1,9 @@
 // Minimaler GitHub-REST-Client (fetch-basiert, kein gh-Binary, kein SDK).
 // Siehe Spec: tarball, trees, contents PUT (blob-SHA!), refs, pulls, /advisories.
 
+import fs from 'node:fs';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { githubToken, log } from './config.js';
 
 const API_BASE = 'https://api.github.com';
@@ -76,6 +79,20 @@ export async function ghBinary(path: string): Promise<ArrayBuffer> {
     throw new Error(ghErrorMessage(path, res.status, body));
   }
   return res.arrayBuffer();
+}
+
+/**
+ * GET → Body direkt auf Platte streamen (v1.9.4). Gegenüber ghBinary() kein
+ * ArrayBuffer + Buffer.from()-Kopie im RAM (2× Tarball-Größe als RSS-Spitze).
+ */
+export async function ghDownload(path: string, dest: string): Promise<void> {
+  const res = await ghFetch(path, { headers: { Accept: 'application/vnd.github+json' } });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(ghErrorMessage(path, res.status, body));
+  }
+  if (!res.body) throw new Error(`GitHub API: leerer Body für ${path}`);
+  await pipeline(Readable.fromWeb(res.body as never), fs.createWriteStream(dest));
 }
 
 /** Paging via Link-Header (rel="next"), per_page=100, page=1,2,… */
