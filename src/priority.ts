@@ -9,6 +9,7 @@
 import type { ImageVulnFinding, Report } from './scan.js';
 import { alpineNote, imageVulnTelegramAdvice, shortImageRef, upstreamNewerOnly } from './scan.js';
 import { soakingMinAgeDays } from './soaking.js';
+import { newerTooYoungNote } from './pinning.js';
 import { isNpmManifest } from './publish.js';
 import { RENOVATE_BRANCH } from './update-branch.js';
 
@@ -70,7 +71,8 @@ export function classifyPriority(
   };
 
   const an = (i: Parameters<typeof alpineNote>[0] | undefined, confirm: boolean): string => {
-    const n = i ? alpineNote(i, confirm) : null;
+    // v1.9.6: Alpine-Hinweis nur wenn reif (zu jung → nicht im Kurzreport/Telegram).
+    const n = i && i.alpineEligibility !== 'too-young' ? alpineNote(i, confirm) : null;
     return n ? `, ${n}` : '';
   };
 
@@ -149,7 +151,7 @@ export function classifyPriority(
     const img = imgOf(f.repo, f.image);
     const label = `${shortImageRef(f.image)}${vc(f.high, f.critical)}`;
     if (f.updateAvailable && img?.eligibility === 'too-young') {
-      add('waiting', f.repo, youngText(label, img.newestSameMajor, img.ageDays) + an(img, false));
+      // v1.9.6: zu junge Image-Tags nicht im Kurzreport/Telegram (Details: report.md-Tabelle).
     } else if (f.updateAvailable || f.digestChanged) {
       add('nice', f.repo, `${label} ${imageVulnTelegramAdvice(f)}${an(img, f.updateAvailable === true)}`);
     } else {
@@ -163,22 +165,19 @@ export function classifyPriority(
       if (i.note || done.has(`${r.name}|${i.image}`)) continue;
       const label = `${shortImageRef(i.image)}${vc(i.vulns.high, i.vulns.critical)}`;
       if (i.updateAvailable && i.eligibility === 'too-young') {
-        add('waiting', r.name, youngText(label, i.newestSameMajor, i.ageDays) + an(i, false));
+        continue; // v1.9.6: zu jung → nicht im Kurzreport/Telegram
       } else if (i.updateAvailable && i.digestPinned) {
         add('nice', r.name, `${shortImageRef(i.image)} digest-pinned, neuer Tag ${i.newestSameMajor} (kein Auto-PR)`);
       } else if (i.updateAvailable) {
-        add(i.eligibility === 'cve-exempt' ? 'urgent' : 'nice', r.name, `${label} → ${i.newestSameMajor}${i.eligibility === 'cve-exempt' ? ' (CVE-Fix)' : ''}${an(i, true)}`);
+        add(i.eligibility === 'cve-exempt' ? 'urgent' : 'nice', r.name, `${label} → ${i.newestSameMajor}${i.eligibility === 'cve-exempt' ? ' (CVE-Fix)' : ''}${i.newerTooYoung ? ` (${i.newerTooYoung.tag} zu jung${i.newerTooYoung.matureOn ? `, reif ab ${i.newerTooYoung.matureOn}` : ''})` : ''}${an(i, true)}`);
       } else if (i.floating && i.exactPin) {
-        add(i.eligibility === 'too-young' ? 'waiting' : 'nice', r.name, i.eligibility === 'too-young' ? youngText(`${i.image} floating`, i.exactPin, i.ageDays) : `${i.image} floating → pin ${i.exactPin}`);
+        if (i.eligibility !== 'too-young') add('nice', r.name, `${i.image} floating → pin ${i.exactPin}${i.newerTooYoung ? ` (${i.newerTooYoung.tag} zu jung${i.newerTooYoung.matureOn ? `, reif ab ${i.newerTooYoung.matureOn}` : ''})` : ''}`);
       } else if (upstreamNewerOnly(i)) {
         add('waiting', r.name, `${shortImageRef(i.image)} Release ${i.upstreamLatest} ohne Image, abwarten`);
       } else if (typeof i.alpineUpdate === 'string') {
         // v1.9.2: Version aktuell, aber neuere Alpine-Minor (report-only).
         const text = `${label} ${alpineNote(i, false)}`;
-        if (i.alpineEligibility === 'too-young') {
-          const mature = matureOn(report.generatedAt, i.alpineAgeDays, min);
-          add('waiting', r.name, `${text}${mature ? `, reif ab ${mature}` : ''}`);
-        } else add('nice', r.name, text);
+        if (i.alpineEligibility !== 'too-young') add('nice', r.name, text); // zu jung: nicht im Kurzreport
       }
     }
   }
@@ -186,10 +185,12 @@ export function classifyPriority(
   // --- Pins / Beta / Renovate ---
   for (const r of report.repos) {
     for (const p of r.pins ?? []) {
+      // v1.9.6: zu junge npm-Packages erscheinen NICHT im Kurzreport/Telegram
+      // (Details bleiben in der Pinning-Tabelle). Soaking-Fallback: reifes
+      // Zwischenziel wird als PR-fähig gezeigt, plus Hinweis auf die neuere.
       if (p.betaPin && p.pinTarget && p.eligibility === 'eligible') {
-        add('nice', r.name, `Beta: ${p.pkg} ${p.current} → ${p.pinTarget}`);
-      } else if (p.pinTarget && p.eligibility === 'too-young') {
-        add('waiting', r.name, youngText(`${p.pkg} ${p.current}`, p.pinTarget, p.ageDays));
+        const ty = newerTooYoungNote(p);
+        add('nice', r.name, `Beta: ${p.pkg} ${p.current} → ${p.pinTarget}${ty ? ` (${ty})` : ''}`);
       }
     }
   }
@@ -201,13 +202,13 @@ export function classifyPriority(
     const npm = rnv.filter((p) => isNpmManifest(p.manifestPath));
     const majors = npm.filter((p) => p.majorOrBreaking);
     const rest = npm.filter((p) => !p.majorOrBreaking);
-    const young = rest.filter((p) => p.eligibility === 'too-young').length;
-    const ready = rest.length - young;
+    // v1.9.6: zu junge Packages nicht zählen/zeigen; leere Zeile entfällt.
+    const ready = rest.filter((p) => p.eligibility !== 'too-young').length;
     const parts: string[] = [];
     if (ready > 0) parts.push(`${ready} Minor/Patch`);
-    if (young > 0) parts.push(`${young} zu jung`);
     if (majors.length > 0) parts.push(`${majors.length} Major (nur Report)`);
     if (other.length > 0) parts.push(`${other.length} Image/Compose/Workspace (nur Report)`);
+    if (parts.length === 0) continue;
     add('low', r.name, `Renovate-Vorschläge: ${parts.join(', ')}`);
   }
   return out;

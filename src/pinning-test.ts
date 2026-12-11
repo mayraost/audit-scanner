@@ -34,6 +34,8 @@ import {
   peerGate,
   prereleaseUpgradeTarget,
   renovateCandidatesToPinFindings,
+  applyRenovateSoakingFallback,
+  soakingFallbackVersion,
 } from './pinning.js';
 import { isBelievable, registryTagCandidates, type ManifestProbe } from './release-check.js';
 import { splitRef } from './image-scan.js';
@@ -670,6 +672,157 @@ export async function pinningTest(): Promise<number> {
       );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ————————————— v1.9.6: Soaking-Fallback (reife Zwischenversion) —————————————
+  // Fall transformer-sharp: beta.11 gepinnt, npm: beta.12 (alt), beta.13 (reif),
+  // beta.14 (zu jung) → Ziel beta.13, Hinweis auf beta.14. Zeitstempel relativ zu now.
+  {
+    const daysAgo = (n: number): string => new Date(Date.now() - n * 86_400_000 - 3_600_000).toISOString();
+    const betaVersions = (names: string[]): Record<string, Record<string, string>> =>
+      Object.fromEntries(names.map((v) => [v, {} as Record<string, string>]));
+    const mkRec = (): PinTestRecorder => ({ puts: [], prBodies: [], prDrafts: [], deletedRefs: [] });
+    const withDir = async (manifest: Record<string, unknown>, fn: (dir: string) => Promise<void>): Promise<void> => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinning-soak-'));
+      try {
+        fs.writeFileSync(path.join(dir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+        await fn(dir);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    const TS = '@payloadcms/transformer-sharp';
+    const allBeta = ['4.0.0-beta.11', '4.0.0-beta.12', '4.0.0-beta.13', '4.0.0-beta.14'];
+
+    await withDir({ name: 'soak', dependencies: { [TS]: '4.0.0-beta.11' } }, async (dir) => {
+      const registry: Record<string, FakePkg> = {
+        [TS]: { latest: '3.62.0', tags: { beta: '4.0.0-beta.14' }, versions: betaVersions(allBeta) },
+      };
+      const published = {
+        [`${TS}@4.0.0-beta.12`]: daysAgo(17),
+        [`${TS}@4.0.0-beta.13`]: daysAgo(4),
+        [`${TS}@4.0.0-beta.14`]: daysAgo(1),
+      };
+      const pin = await collectPinning(REPO, dir, fakeDeps({ registry, published }, mkRec()));
+      const f = pin.findings.find((x) => x.pkg === TS);
+      check('S1 transformer-sharp: Ziel = beta.13 (beta.14 zu jung)', f?.pinTarget === '4.0.0-beta.13' && f.eligibility === 'eligible', JSON.stringify(f && { t: f.pinTarget, e: f.eligibility }));
+      check('S1 Hinweis: beta.14 zu jung, reif ab (+3d)', f?.newerTooYoung?.version === '4.0.0-beta.14' && /^\d{4}-\d\d-\d\d$/.test(f.newerTooYoung.matureOn ?? ''), JSON.stringify(f?.newerTooYoung));
+      check('S1 fixable (PR-Ziel beta.13)', pin.fixable.some((x) => x.pkg === TS && x.pinTarget === '4.0.0-beta.13'));
+      check('S1 Kanal beta → beta', f?.pinTargetKind === 'beta' && f.prereleaseHint === '4.0.0-beta.13');
+    });
+
+    await withDir({ name: 'soak', dependencies: { [TS]: '4.0.0-beta.11' } }, async (dir) => {
+      const registry: Record<string, FakePkg> = {
+        [TS]: { latest: '3.62.0', tags: { beta: '4.0.0-beta.14' }, versions: betaVersions(allBeta) },
+      };
+      const published = {
+        [`${TS}@4.0.0-beta.12`]: daysAgo(2),
+        [`${TS}@4.0.0-beta.13`]: daysAgo(1),
+        [`${TS}@4.0.0-beta.14`]: daysAgo(0),
+      };
+      const pin = await collectPinning(REPO, dir, fakeDeps({ registry, published }, mkRec()));
+      const f = pin.findings.find((x) => x.pkg === TS);
+      check('S2 keine reife Zwischenversion → altes Verhalten (beta.14 zu jung)', f?.pinTarget === '4.0.0-beta.14' && f.eligibility === 'too-young' && !f.newerTooYoung && !pin.fixable.some((x) => x.pkg === TS), JSON.stringify(f && { t: f.pinTarget, e: f.eligibility }));
+    });
+
+    // Payload-Familie: je Paket verschiedener Fallback → nur anbieten, wenn alle gleich.
+    const fam = { name: 'soak', dependencies: { [TS]: '4.0.0-beta.11', payload: '4.0.0-beta.11' } };
+    await withDir(fam, async (dir) => {
+      const registry: Record<string, FakePkg> = {
+        [TS]: { latest: '3.62.0', tags: { beta: '4.0.0-beta.14' }, versions: betaVersions(allBeta) },
+        payload: { latest: '3.62.0', tags: { beta: '4.0.0-beta.14' }, versions: betaVersions(allBeta) },
+      };
+      const same = {
+        [`${TS}@4.0.0-beta.13`]: daysAgo(4), [`${TS}@4.0.0-beta.14`]: daysAgo(1),
+        'payload@4.0.0-beta.13': daysAgo(4), 'payload@4.0.0-beta.14': daysAgo(1),
+        [`${TS}@4.0.0-beta.12`]: daysAgo(17), 'payload@4.0.0-beta.12': daysAgo(17),
+      };
+      const ok1 = await collectPinning(REPO, dir, fakeDeps({ registry, published: same }, mkRec()));
+      check('S3 Familie gleich → beide beta.13', ok1.fixable.length === 2 && ok1.fixable.every((x) => x.pinTarget === '4.0.0-beta.13'), ok1.fixable.map((x) => `${x.pkg}@${x.pinTarget}`).join(','));
+      const mixed = { ...same, 'payload@4.0.0-beta.14': daysAgo(4) }; // payload: beta.14 reif, TS: beta.14 jung
+      const bad = await collectPinning(REPO, dir, fakeDeps({ registry, published: mixed }, mkRec()));
+      const tsF = bad.findings.find((x) => x.pkg === TS);
+      check('S3 Familie uneinheitlich → Fallback zurückgebaut (TS bleibt beta.14 zu jung)', tsF?.pinTarget === '4.0.0-beta.14' && tsF.eligibility === 'too-young' && !tsF.newerTooYoung && !bad.fixable.some((x) => x.pkg === TS), JSON.stringify(tsF && { t: tsF.pinTarget, e: tsF.eligibility }));
+    });
+
+    // Stabil floating + Peer-Gate: Fallback-Kandidat läuft durchs Peer-Gate.
+    await withDir({ name: 'soak', dependencies: { lodash: '^4.17.0', host: '1.0.0' } }, async (dir) => {
+      const registry: Record<string, FakePkg> = {
+        lodash: { latest: '4.18.1', tags: { next: '4.19.0-beta.1' }, versions: betaVersions(['4.17.0', '4.17.9', '4.18.0', '4.18.1', '4.19.0-beta.1']) },
+        host: { latest: '1.0.0', versions: { '1.0.0': { lodash: '~4.17.0' } } },
+      };
+      const published = {
+        'lodash@4.17.9': daysAgo(30), 'lodash@4.18.0': daysAgo(4), 'lodash@4.18.1': daysAgo(1), 'lodash@4.19.0-beta.1': daysAgo(9),
+      };
+      const peerPin = await collectPinning(REPO, dir, fakeDeps({ registry, published }, mkRec()));
+      const lo = peerPin.findings.find((x) => x.pkg === 'lodash');
+      check('S4 Fallback durchs Peer-Gate: 4.18.0 verletzt ~4.17 → 4.17.9', lo?.pinTarget === '4.17.9' && !!lo.peerConflict, JSON.stringify(lo && { t: lo.pinTarget, pc: lo.peerConflict?.range }));
+      const noPeer = { ...registry, host: { latest: '1.0.0', versions: { '1.0.0': {} as Record<string, string> } } };
+      const free = await collectPinning(REPO, dir, fakeDeps({ registry: noPeer, published }, mkRec()));
+      const lf = free.findings.find((x) => x.pkg === 'lodash');
+      check('S4 stabil: latest 4.18.1 jung → 4.18.0 reif (nie Prerelease 4.19.0-beta.1)', lf?.pinTarget === '4.18.0' && lf.eligibility === 'eligible' && lf.newerTooYoung?.version === '4.18.1' && free.fixable.some((x) => x.pkg === 'lodash'), JSON.stringify(lf && { t: lf.pinTarget, e: lf.eligibility }));
+    });
+
+    // Pure Regeln: Deprecated, Kanal, unbekanntes Alter, Obergrenze.
+    {
+      const mk = (versions: string[], pub: Record<string, string | null>, deprecated: string[] = []) => ({
+        versionsOf: async () => versions,
+        publishedAt: async (_p: string, v: string) => ({ publishedAt: pub[v] ?? null }),
+        packument: async () => ({ versions: Object.fromEntries(versions.map((v) => [v, deprecated.includes(v) ? { deprecated: 'x' } : {}])) }),
+      });
+      const dep1 = await soakingFallbackVersion({
+        pkg: 'p', current: '4.0.0-beta.1', target: '4.0.0-beta.5',
+        deps: mk(['4.0.0-beta.2', '4.0.0-beta.3', '4.0.0-beta.4', '4.0.0-beta.5'], { '4.0.0-beta.2': daysAgo(20), '4.0.0-beta.3': daysAgo(10), '4.0.0-beta.4': daysAgo(9) }, ['4.0.0-beta.4']),
+      });
+      check('S5 deprecated übersprungen → beta.3', dep1?.version === '4.0.0-beta.3', dep1?.version);
+      const rcOnly = await soakingFallbackVersion({
+        pkg: 'p', current: '4.0.0-beta.1', target: '4.0.0-beta.5',
+        deps: mk(['4.0.0-rc.1', '4.0.0-beta.5'], { '4.0.0-rc.1': daysAgo(20) }),
+      });
+      check('S5 Kanal-Wechsel beta → rc ist kein Fallback', rcOnly === null);
+      const stableCur = await soakingFallbackVersion({
+        pkg: 'p', current: '1.0.0', target: '1.2.0',
+        deps: mk(['1.1.0-beta.1', '1.1.0-rc.1'], { '1.1.0-beta.1': daysAgo(20), '1.1.0-rc.1': daysAgo(20) }),
+      });
+      check('S5 stable → nie Prerelease als Fallback', stableCur === null);
+      const unknown = await soakingFallbackVersion({
+        pkg: 'p', current: '1.0.0', target: '1.2.0', deps: mk(['1.1.0'], { '1.1.0': null }),
+      });
+      check('S5 unbekanntes Alter ist nicht reif (kein Fallback)', unknown === null);
+      const failing = await soakingFallbackVersion({
+        pkg: 'p', current: '1.0.0', target: '1.2.0',
+        deps: { versionsOf: async () => { throw new Error('boom'); }, publishedAt: async () => ({ publishedAt: null }), packument: async () => null },
+      });
+      check('S5 Fehler → fail-soft null', failing === null);
+    }
+
+    // Renovate: zu junges Ziel → reife Zwischenversion (gleicher Major) als pinTarget → PR.
+    {
+      const cand = (extra: Record<string, unknown> = {}) => ({
+        packageFile: 'package.json', depName: 'semver', depType: 'dependencies', currentValue: '7.6.0', newVersion: '7.9.0',
+        updateType: 'minor', releaseTimestamp: daysAgo(1), ageDays: 1, isBreaking: false, ...extra,
+      });
+      const registry: Record<string, FakePkg> = {
+        semver: { latest: '8.0.0', versions: betaVersions(['7.6.0', '7.8.6', '7.9.0', '8.0.0']) },
+      };
+      const published = { 'semver@7.8.6': daysAgo(5), 'semver@7.9.0': daysAgo(1), 'semver@8.0.0': daysAgo(20) };
+      const deps = fakeDeps({ registry, published, files: { 'package.json': `${JSON.stringify({ name: 'demo', dependencies: { semver: '7.6.0' } }, null, 2)}\n`, 'package-lock.json': LOCK }, regen: () => ({ content: `${LOCK} ` }) }, mkRec());
+      const fs1 = renovateCandidatesToPinFindings([cand() as never], []);
+      await applyRenovateSoakingFallback(fs1, deps);
+      const r1 = fs1[0];
+      check('S6 Renovate zu jung → Fallback 7.8.6 (nicht Major 8.0.0)', r1?.pinTarget === '7.8.6' && r1.eligibility === 'eligible' && r1.newerTooYoung?.version === '7.9.0', JSON.stringify(r1 && { t: r1.pinTarget, e: r1.eligibility }));
+      const rec = mkRec();
+      const prDeps = fakeDeps({ registry, published, files: { 'package.json': `${JSON.stringify({ name: 'demo', dependencies: { semver: '7.6.0' } }, null, 2)}\n`, 'package-lock.json': LOCK }, regen: () => ({ content: `${LOCK} ` }) }, rec);
+      const applied = await applyPins(REPO, 'renovate-audit-updates', fs1, prDeps);
+      const man = rec.puts.find((x) => x.path === 'package.json')?.content ?? '';
+      check('S6 Renovate-PR schreibt 7.8.6 ins Manifest', /"semver": "7\.8\.6"/.test(man), `${applied.changes.length} ${man.trim()}`);
+      const fsMajor = renovateCandidatesToPinFindings([cand({ updateType: 'major', newVersion: '8.0.0', releaseTimestamp: daysAgo(1) }) as never], []);
+      await applyRenovateSoakingFallback(fsMajor, deps);
+      check('S6 Major-Kandidat bekommt keinen Fallback', fsMajor[0]?.pinTarget === undefined);
+      const fsNone = renovateCandidatesToPinFindings([cand() as never], []);
+      await applyRenovateSoakingFallback(fsNone, { ...deps, versionsOf: async () => { throw new Error('offline'); } });
+      check('S6 Renovate-Fallback fail-soft bei Registry-Fehler', fsNone[0]?.eligibility === 'too-young' && fsNone[0]?.pinTarget === undefined);
     }
   }
 

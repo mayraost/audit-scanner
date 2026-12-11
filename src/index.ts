@@ -9,6 +9,7 @@ import {
   digestPinVerdict,
   newestExactTag,
   newestSameMajorTag,
+  soakingFallbackTag,
   replaceTag,
   isSecurityToolBump,
   splitRef,
@@ -28,7 +29,7 @@ import {
 } from './release-check.js';
 import { isPinnedPrereleaseSpec, renovateToPinFindings } from './pinning.js';
 import { parseRenovateLog } from './renovate.js';
-import { ageInDays, updateEligibility } from './soaking.js';
+import { ageInDays, matureOnDate, updateEligibility } from './soaking.js';
 import { loadInventory } from './inventory.js';
 import { llmEnabled, triageFindings, type TriageInput } from './llm.js';
 import {
@@ -587,6 +588,36 @@ async function imageFreshnessTest(): Promise<number> {
     digestPinVerdict(nodePin.digest, null).mutated === false
   );
 
+  // v1.9.6 Soaking-Fallback (Images): neuester Tag zu jung → neuester REIFER Tag derselben Variante.
+  {
+    const dayAgo = (n: number): string => new Date(Date.now() - n * 86_400_000 - 3_600_000).toISOString();
+    const tags = ['22.23.5-slim', '22.23.6-slim', '22.23.7-slim', '22.23.8-slim', '22.23.8-alpine3.24', '23.0.0-slim', '22.23.9-slim-rc1'];
+    const pub: Record<string, string> = {
+      '22.23.6-slim': dayAgo(10), '22.23.7-slim': dayAgo(4), '22.23.8-slim': dayAgo(1), '22.23.8-alpine3.24': dayAgo(9),
+    };
+    const fb = await soakingFallbackTag({
+      current: '22.23.5-slim', tags, tooYoung: '22.23.8-slim', tooYoungPublishedAt: pub['22.23.8-slim'],
+      pick: newestSameMajorTag, accept: (c) => strictlyNewer('22.23.5-slim', c),
+      publishedAt: async (t) => pub[t] ?? null,
+    });
+    check('Image-Fallback: 22.23.8-slim zu jung → 22.23.7-slim (gleiche Variante, nicht alpine/Major)', fb?.tag === '22.23.7-slim' && fb.newerTooYoung.tag === '22.23.8-slim' && /^\d{4}-\d\d-\d\d$/.test(fb.newerTooYoung.matureOn ?? ''), JSON.stringify(fb));
+    const none = await soakingFallbackTag({
+      current: '22.23.7-slim', tags, tooYoung: '22.23.8-slim', pick: newestSameMajorTag,
+      accept: (c) => strictlyNewer('22.23.7-slim', c), publishedAt: async (t) => pub[t] ?? null,
+    });
+    check('Image-Fallback: kein reifer Tag > current → null (altes Verhalten)', none === null, JSON.stringify(none));
+    const unknownAge = await soakingFallbackTag({
+      current: '22.23.5-slim', tags: ['22.23.5-slim', '22.23.6-slim', '22.23.8-slim'], tooYoung: '22.23.8-slim', pick: newestSameMajorTag,
+      accept: (c) => strictlyNewer('22.23.5-slim', c), publishedAt: async () => null,
+    });
+    check('Image-Fallback: unbekanntes Alter ist nicht reif', unknownAge === null);
+    const exactFb = await soakingFallbackTag({
+      current: '22', tags: ['22.23.5', '22.23.6', '22.23.7'], tooYoung: '22.23.7', pick: newestExactTag,
+      publishedAt: async (t) => (t === '22.23.6' ? dayAgo(8) : dayAgo(0)),
+    });
+    check('Image-Fallback: floating-Pin → neuester reifer Exact-Tag', exactFb?.tag === '22.23.6', JSON.stringify(exactFb));
+  }
+
   process.stdout.write(ok ? './ image-freshness-test PASS\n' : '✗ image-freshness-test FAIL\n');
   return ok ? 0 : 1;
 }
@@ -639,7 +670,7 @@ function priorityTest(): number {
   const alpImg = { ...fakeImage('node:26.15.0-alpine3.24', 0, 0, ['Dockerfile']), alpineUpdate: '26.15.0-alpine3.25', alpineEligibility: 'eligible' as const, alpineAgeDays: 9 };
   const mixed = fakeReport([
     { ...fakeRepo('repo-a', [critImg, youngImg]), highPr: { status: 'created', prUrl: 'https://github.com/mayraost/repo-a/pull/1', branch: 'high-audit-updates' } },
-    { ...fakeRepo('repo-b', [alpImg]), auditPr: { status: 'exists', prUrl: 'https://github.com/mayraost/repo-b/pull/2', branch: 'audit-updates' } },
+    { ...fakeRepo('repo-b', [alpImg, fakeImage('python:3.14.1-slim', 5, 0, ['Dockerfile'])]), auditPr: { status: 'exists', prUrl: 'https://github.com/mayraost/repo-b/pull/2', branch: 'audit-updates' } },
   ]);
   const gm = classifyPriority(mixed);
   const has = (b: string, re: RegExp): boolean => gm.some((g) => g.bucket === b && re.test(g.text));
@@ -647,7 +678,12 @@ function priorityTest(): number {
   check('🔴 Critical-Image mit neuerem Tag', has('urgent', /node:22\.23\.5-slim \[H57\/C2\] → Pin auf neueren Tag/));
   check('🟢 Update-PR', has('nice', /Update-PR/));
   check('🟢 Alpine 3.24 → 3.25 verfügbar, ohne [H0/C0]-Rauschen', has('nice', /alpine3\.24 Alpine 3\.24 → 3\.25 verfügbar/) && !has('nice', /\[H0\/C0\]/));
-  check('⏳ zu jung mit "reif ab"', has('waiting', /postgres:17\.9-alpine3\.23.*zu jung \(1d\), reif ab 2026-12-13/), JSON.stringify(gm.filter((g) => g.bucket === 'waiting').map((g) => g.text)));
+  check('zu junges Image (v1.9.6) NICHT in Kurzreport/Telegram', !gm.some((g) => /zu jung|postgres:17/.test(g.text)), JSON.stringify(gm.map((g) => g.text)));
+  check('⏳ bleibt für Image ohne neueren Tag', has('waiting', /python:3\.14\.1-slim/), JSON.stringify(gm.filter((g) => g.bucket === 'waiting').map((g) => g.text)));
+  const fbImg = { ...fakeImage('node:22.23.5-slim', 0, 0, ['Dockerfile']), updateAvailable: true, newestSameMajor: '22.23.6-slim', eligibility: 'eligible' as const, newerTooYoung: { tag: '22.23.7-slim', ageDays: 1, matureOn: '2026-12-14' } };
+  const alpYoung = { ...fakeImage('node:26.15.0-alpine3.24', 0, 0, ['Dockerfile']), alpineUpdate: '26.15.0-alpine3.25', alpineEligibility: 'too-young' as const, alpineAgeDays: 1 };
+  const gfi = classifyPriority(fakeReport([fakeRepo('repo-i', [fbImg, alpYoung])]));
+  check('Image-Soaking-Fallback: 🟢 Ziel + Hinweis neuere zu junge; Alpine zu jung unsichtbar', gfi.length === 1 && gfi[0]?.bucket === 'nice' && /→ 22\.23\.6-slim \(22\.23\.7-slim zu jung, reif ab 2026-12-14\)/.test(gfi[0].text), JSON.stringify(gfi.map((g) => g.text)));
   const tm = telegramBody(mixed, true, mixed.imageVulnFindings);
   check('Reihenfolge 🔴 → 🟢 → ⏳', tm.indexOf('🔴') >= 0 && tm.indexOf('🔴') < tm.indexOf('🟢') && tm.indexOf('🟢') < tm.indexOf('⏳'), tm);
   const md = priorityMarkdownLines(gm).join('\n');
@@ -677,7 +713,14 @@ function priorityTest(): number {
   const rr = { ...fakeRepo('repo-r', []), pins: [rp('a', false), rp('b', false), rp('c', false, true), rp('d', true)], renovatePr: { status: 'created' as const, prUrl: 'https://github.com/mayraost/repo-r/pull/9', branch: 'renovate-audit-updates', bumped: ['a', 'b'] } };
   const gr = classifyPriority(fakeReport([rr]));
   check('⚪ Renovate-PR in Low prio', gr.some((g) => g.bucket === 'low' && /Renovate-PR \(neu, 2 Updates\)/.test(g.text) && g.url?.endsWith('/pull/9')), JSON.stringify(gr));
-  check('⚪ Renovate je Repo: 2 Minor/Patch, 1 zu jung, 1 Major', gr.some((g) => g.bucket === 'low' && /2 Minor\/Patch, 1 zu jung, 1 Major \(nur Report\)/.test(g.text)), JSON.stringify(gr.map((g) => g.text)));
+  check('⚪ Renovate je Repo: 2 Minor/Patch, 1 Major, KEIN "zu jung" (v1.9.6)', gr.some((g) => g.bucket === 'low' && /^Renovate-Vorschläge: 2 Minor\/Patch, 1 Major \(nur Report\)$/.test(g.text)) && !gr.some((g) => /zu jung/.test(g.text)), JSON.stringify(gr.map((g) => g.text)));
+  // v1.9.6: zu junge npm-Packages nirgends in Telegram/Kurzübersicht; leere Repo-Zeile entfällt.
+  const onlyYoung = { ...fakeRepo('repo-y', []), pins: [rp('a', false, true), { ...rp('b', false, true), betaPin: true, pinTarget: '2.0.0-beta.2', current: '2.0.0-beta.1' }] };
+  const gy = classifyPriority(fakeReport([onlyYoung]));
+  check('npm zu jung → weder ⏳ noch Renovate-Zeile', gy.length === 0, JSON.stringify(gy.map((g) => g.text)));
+  const fbPin = { ...rp('payload', false), source: 'pinning' as const, betaPin: true, current: '4.0.0-beta.11', pinTarget: '4.0.0-beta.13', newerTooYoung: { version: '4.0.0-beta.14', ageDays: 2, matureOn: '2026-12-13' } };
+  const gf = classifyPriority(fakeReport([{ ...fakeRepo('repo-f', []), pins: [fbPin] }]));
+  check('Soaking-Fallback: 🟢 Ziel + Hinweis neuere zu junge, keine ⏳-Zeile', gf.length === 1 && gf[0]?.bucket === 'nice' && /payload 4\.0\.0-beta\.11 → 4\.0\.0-beta\.13 \(4\.0\.0-beta\.14 zu jung, reif ab 2026-12-13\)/.test(gf[0].text), JSON.stringify(gf.map((g) => g.text)));
   const tr = telegramBody(fakeReport([rr]), true, []);
   check('⚪ Telegram: Low-prio-Block nach 🟢, vor ⏳', /⚪ Low prio/.test(tr) && !/🔴/.test(tr), tr);
   const rc = { ...rp('img', false), manifestPath: 'docker-compose.local.yml' };
@@ -846,6 +889,7 @@ function soakingTest(): number {
   );
   check('UPDATE_MIN_AGE_DAYS=0 → sofort', el({ publishedAt: ago(0), minAgeDays: 0 }).eligibility === 'eligible');
   check('Alter wird korrekt gerundet', ageInDays(ago(2), now) === 2, `age=${ageInDays(ago(2), now)}d`);
+  check('matureOnDate: Publish + 3d (beta.14 10.12. → 13.12.)', matureOnDate('2026-12-10T10:00:00Z', 3) === '2026-12-13' && matureOnDate(null, 3) === null);
   check('Future-Datum → 0d', ageInDays(new Date(now.getTime() + 86_400_000).toISOString(), now) === 0);
 
   // Pre-Release-Klassifikation

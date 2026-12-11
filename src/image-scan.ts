@@ -30,7 +30,7 @@ import { OWNER, TRIVY_BIN, TRIVY_CACHE_DIR, log } from './config.js';
 import type { RepoInfo } from './inventory.js';
 import { imageDigest, imagePublishedAt } from './publish-dates.js';
 import { upstreamReleaseCheck } from './release-check.js';
-import { updateEligibility, type Eligibility } from './soaking.js';
+import { ageInDays, matureOnDate, soakingMinAgeDays, updateEligibility, type Eligibility } from './soaking.js';
 import { readFile, type ApplyResult, type FileDeps } from './update-branch.js';
 
 const execFileP = promisify(execFile);
@@ -85,6 +85,11 @@ export interface ImageFinding {
   eligibilityLabel?: string;
   /** v1.6.0: Alter des Kandidaten in Tagen. */
   ageDays?: number | null;
+  /**
+   * v1.9.6 Soaking-Fallback: der NEUESTE Tag war zu jung, `newestSameMajor` /
+   * `exactPin` ist der neueste REIFE Tag dazwischen. Hier der übersprungene.
+   */
+  newerTooYoung?: { tag: string; ageDays: number | null; matureOn: string | null };
   /** v1.6.2: Manifest-Digest des aktuellen Tags (null = Lookup fehlgeschlagen). */
   digest?: string | null;
   /** v1.6.2: Digest-Stand aus dem letzten Lauf (null = erstes Mal gesehen). */
@@ -626,6 +631,64 @@ export function strictlyNewer(currentTag: string, candidateTag: string): boolean
 }
 
 /**
+ * Soaking-Fallback für Image-Tags (v1.9.6): der neueste Tag ist zu jung → den
+ * neuesten REIFEN Tag derselben Variante/Major zurückgeben (pick = dieselbe
+ * Auswahlregel wie für das Hauptziel, z. B. newestSameMajorTag), `accept` filtert
+ * (z. B. strictlyNewer als current). Unbekanntes Alter ≠ reif. Fail-soft → null.
+ */
+export async function soakingFallbackTag(opts: {
+  current: string;
+  tags: string[];
+  tooYoung: string;
+  tooYoungPublishedAt?: string | null;
+  pick: (current: string, tags: string[]) => string | null;
+  accept?: (candidate: string) => boolean;
+  publishedAt: (tag: string) => Promise<string | null>;
+  minAgeDays?: number;
+  now?: Date;
+}): Promise<{ tag: string; publishedAt: string | null; newerTooYoung: NonNullable<ImageFinding['newerTooYoung']> } | null> {
+  try {
+    const minAge = opts.minAgeDays ?? soakingMinAgeDays();
+    if (minAge === 0) return null;
+    const curVariant = tagSemantics(opts.current).variant;
+    let pool = opts.tags.filter((t) => t !== opts.tooYoung);
+    for (let i = 0; i < 10; i++) {
+      const cand = opts.pick(opts.current, pool);
+      if (!cand || cand === opts.tooYoung) return null;
+      if (opts.accept && !opts.accept(cand)) return null;
+      pool = pool.filter((t) => t !== cand);
+      // Variante muss exakt passen (kein OS-Basis-Wechsel durch den Fallback).
+      if (tagSemantics(cand).variant !== curVariant) continue;
+      if (!strictlyNewerOrEqualVersion(cand, opts.tooYoung)) continue;
+      const pub = await opts.publishedAt(cand);
+      const age = ageInDays(pub, opts.now);
+      if (age === null || age < minAge) continue;
+      return {
+        tag: cand,
+        publishedAt: pub,
+        newerTooYoung: {
+          tag: opts.tooYoung,
+          ageDays: ageInDays(opts.tooYoungPublishedAt ?? null, opts.now),
+          matureOn: matureOnDate(opts.tooYoungPublishedAt ?? null, minAge),
+        },
+      };
+    }
+    return null;
+  } catch (err) {
+    log(`Soaking-Fallback ${opts.current}: ${err instanceof Error ? err.message : '?'} — altes Verhalten.`);
+    return null;
+  }
+}
+
+/** candidate liegt nicht über dem zu jungen Tag (Fallback ist immer <= Ziel). */
+function strictlyNewerOrEqualVersion(candidate: string, tooYoung: string): boolean {
+  const a = semver.coerce(stripVariant(candidate));
+  const b = semver.coerce(stripVariant(tooYoung));
+  if (!a || !b) return false;
+  return semver.lte(a, b);
+}
+
+/**
  * Floating→Pin-Bump-Ziel: neuester EXAKTER (3-Komp, non-prerelease) Tag im
  * selben Major. Variant des current-Tags wird token-basiert gematcht
  * (`alpine` → alpine3.x, `slim` → `slim-trixie`), sonst Fallback auf alle
@@ -810,10 +873,31 @@ export async function scanRepoImages(
       f.eligibility = el.eligibility;
       f.eligibilityLabel = el.label;
       f.ageDays = el.ageDays;
-      if (el.eligibility === 'too-young') continue; // Info ja, PR nein
+      let target = newest;
+      if (el.eligibility === 'too-young') {
+        // v1.9.6 Soaking-Fallback: neuester REIFER Tag zwischen current und newest.
+        const fb = await soakingFallbackTag({
+          current: f.current,
+          tags,
+          tooYoung: newest,
+          tooYoungPublishedAt: age.publishedAt,
+          pick: newestSameMajorTag,
+          accept: (c) => strictlyNewer(f.current, c),
+          publishedAt: async (t) => (await imagePublishedAt(f.base, t, f.registry)).publishedAt,
+        });
+        if (!fb) continue; // Info ja, PR nein (altes Verhalten)
+        target = fb.tag;
+        f.newerTooYoung = fb.newerTooYoung;
+        f.newestSameMajor = fb.tag;
+        f.newestPublishedAt = fb.publishedAt;
+        const fel = updateEligibility({ variantChange: false, publishedAt: fb.publishedAt, cveFix: false });
+        f.eligibility = fel.eligibility;
+        f.eligibilityLabel = fel.label;
+        f.ageDays = fel.ageDays;
+      }
       for (const file of f.sourceFiles) {
         const existing = bumpPlan.find((p) => p.file === file);
-        const bump = { from: f.image, to: `${f.base}:${newest}` };
+        const bump = { from: f.image, to: `${f.base}:${target}` };
         if (existing) existing.bumps.push(bump);
         else bumpPlan.push({ file, bumps: [bump] });
       }
@@ -836,10 +920,30 @@ export async function scanRepoImages(
       f.eligibility = el.eligibility;
       f.eligibilityLabel = el.label;
       f.ageDays = el.ageDays;
-      if (el.eligibility === 'too-young') continue;
+      let pinTo = exact;
+      if (el.eligibility === 'too-young') {
+        // v1.9.6 Soaking-Fallback auch für den Exact-Pin (neuester reifer Tag).
+        const fb = await soakingFallbackTag({
+          current: f.current,
+          tags,
+          tooYoung: exact,
+          tooYoungPublishedAt: age.publishedAt,
+          pick: newestExactTag,
+          publishedAt: async (t) => (await imagePublishedAt(f.base, t, f.registry)).publishedAt,
+        });
+        if (!fb) continue;
+        pinTo = fb.tag;
+        f.newerTooYoung = fb.newerTooYoung;
+        f.exactPin = fb.tag;
+        f.newestPublishedAt = fb.publishedAt;
+        const fel = updateEligibility({ variantChange: false, publishedAt: fb.publishedAt, cveFix: false });
+        f.eligibility = fel.eligibility;
+        f.eligibilityLabel = fel.label;
+        f.ageDays = fel.ageDays;
+      }
       for (const file of f.sourceFiles) {
         const existing = bumpPlan.find((p) => p.file === file);
-        const bump = { from: f.image, to: `${f.base}:${exact}` };
+        const bump = { from: f.image, to: `${f.base}:${pinTo}` };
         if (existing) existing.bumps.push(bump);
         else bumpPlan.push({ file, bumps: [bump] });
       }

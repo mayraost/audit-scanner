@@ -45,7 +45,7 @@ import { channelCompatible, classifyPrerelease } from './prerelease.js';
 import { npmVersionPublishedAt } from './publish-dates.js';
 import type { RenovateCandidate } from './renovate.js';
 import { collectRenovateCandidates, renovateEnabled } from './renovate.js';
-import { updateEligibility, type Eligibility } from './soaking.js';
+import { ageInDays, matureOnDate, soakingMinAgeDays, updateEligibility, type Eligibility, type EligibilityResult } from './soaking.js';
 import { defaultFileDeps, type ApplyResult, type FileDeps } from './update-branch.js';
 
 
@@ -100,6 +100,25 @@ export interface PinFinding {
   pinTarget?: string;
   /** v1.8.0: Art des Beta-Ziels — `beta` = Kanal-Update, `stable` = Kanal-Abschluss. */
   pinTargetKind?: 'beta' | 'stable';
+  /**
+   * v1.9.6 Soaking-Fallback: die NEUESTE Zielversion war zu jung, `pinTarget`
+   * ist die neueste REIFE Zwischenversion. Hier steht die übersprungene zu junge.
+   */
+  newerTooYoung?: { version: string; ageDays: number | null; matureOn: string | null };
+  /** v1.9.6: Zustand vor dem Fallback (Rückbau, wenn die Payload-Familie auseinanderliefe). */
+  soakFallbackOrig?: Pick<
+    PinFinding,
+    | 'pinTarget'
+    | 'pinTargetKind'
+    | 'latestPublishedAt'
+    | 'eligibility'
+    | 'eligibilityLabel'
+    | 'ageDays'
+    | 'prereleaseHint'
+    | 'prereleasePublishedAt'
+    | 'prereleaseEligibility'
+    | 'prereleaseLabel'
+  >;
 }
 
 export interface PinScanResult {
@@ -231,7 +250,7 @@ interface NpmPackument {
   'dist-tags'?: Record<string, string>;
   time?: Record<string, string>;
   /** Alle veröffentlichten Versionen mit Metadaten (v1.7.2: Peer-Gate). */
-  versions?: Record<string, { peerDependencies?: Record<string, string> }>;
+  versions?: Record<string, { peerDependencies?: Record<string, string>; deprecated?: string }>;
 }
 
 /**
@@ -243,7 +262,7 @@ interface NpmPackument {
 export interface PackumentView {
   'dist-tags'?: Record<string, string>;
   time?: Record<string, string>;
-  versions?: Record<string, { peerDependencies?: Record<string, string> }>;
+  versions?: Record<string, { peerDependencies?: Record<string, string>; deprecated?: string }>;
 }
 
 const packumentCache = new Map<string, PackumentView | null>();
@@ -340,6 +359,188 @@ export function prereleaseUpgradeTarget(
   // ist das der Abschluss (beta.9 < 4.0.0 → stable).
   candidates.sort((a, b) => semver.rcompare(a.target, b.target));
   return candidates[0] ?? null;
+}
+
+// ————————————————— v1.9.6: Soaking-Fallback (reife Zwischenversion) ——————————————
+//
+// Ist die NEUESTE Zielversion zu jung (UPDATE_MIN_AGE_DAYS), wird die neueste
+// REIFE Version v mit current < v < Ziel angeboten (statt nur "zu jung, reif ab
+// X" zu melden). Kanal-Regeln: Ziel stable → nie Prerelease; Pre-Release-Kandidat
+// nur, wenn current selbst Prerelease ist und der Kanal passt (channelCompatible),
+// nie Exoten, nie stable → beta. Deprecated Versionen entfallen. Unbekanntes
+// Alter zählt NICHT als reif (ein Fallback ist optional, kein fail-open).
+// Fail-soft: jeder Fehler → null → altes Verhalten ("zu jung").
+
+export { matureOnDate };
+
+export interface SoakFallbackResult {
+  version: string;
+  kind: 'beta' | 'stable';
+  publishedAt: string | null;
+  el: EligibilityResult;
+  newerTooYoung: NonNullable<PinFinding['newerTooYoung']>;
+}
+
+export async function soakingFallbackVersion(opts: {
+  pkg: string;
+  current: string;
+  /** Die zu junge Zielversion (exklusive Obergrenze). */
+  target: string;
+  /** Publish-Datum der zu jungen Zielversion (für "reif ab"). */
+  targetPublishedAt?: string | null;
+  deps: Pick<PinDeps, 'versionsOf' | 'publishedAt' | 'packument'>;
+  /** true = Fallback bleibt im selben Major wie `current` (Renovate: Major nie auto). */
+  sameMajor?: boolean;
+  minAgeDays?: number;
+  now?: Date;
+}): Promise<SoakFallbackResult | null> {
+  try {
+    const minAge = opts.minAgeDays ?? soakingMinAgeDays();
+    if (minAge === 0) return null;
+    const cur = semver.valid(opts.current) ?? semver.coerce(opts.current)?.version ?? null;
+    if (!cur || !semver.valid(opts.target) || !semver.gt(opts.target, cur)) return null;
+    const curIsPre = semver.prerelease(cur) !== null;
+    const targetIsPre = semver.prerelease(opts.target) !== null;
+    const versions = (await opts.deps.versionsOf(opts.pkg)) ?? [];
+    const pack = await opts.deps.packument(opts.pkg);
+    const cands = versions
+      .filter((v) => {
+        if (!semver.valid(v) || !semver.gt(v, cur) || !semver.lt(v, opts.target)) return false;
+        if (opts.sameMajor && semver.major(v) !== semver.major(cur)) return false;
+        if (pack?.versions?.[v]?.deprecated) return false;
+        if (semver.prerelease(v) === null) return true; // stabil zwischen den Stufen: ok
+        if (!targetIsPre || !curIsPre) return false; // bei stable-Ziel/stable-current nie Prerelease
+        if (classifyPrerelease(v).cls === 'exotic') return false;
+        return channelCompatible(cur, v);
+      })
+      .sort((a, b) => semver.rcompare(a, b))
+      .slice(0, 12); // Registry-Last begrenzen
+    for (const v of cands) {
+      const pub = await opts.deps.publishedAt(opts.pkg, v);
+      const age = ageInDays(pub.publishedAt, opts.now);
+      if (age === null || age < minAge) continue;
+      const el = updateEligibility({ variantChange: false, publishedAt: pub.publishedAt, cveFix: false, minAgeDays: minAge, now: opts.now });
+      return {
+        version: v,
+        kind: semver.prerelease(v) === null ? 'stable' : 'beta',
+        publishedAt: pub.publishedAt,
+        el,
+        newerTooYoung: {
+          version: opts.target,
+          ageDays: ageInDays(opts.targetPublishedAt ?? null, opts.now),
+          matureOn: matureOnDate(opts.targetPublishedAt ?? null, minAge),
+        },
+      };
+    }
+    return null;
+  } catch (err) {
+    log(`Soaking-Fallback ${opts.pkg}: ${err instanceof Error ? err.message : '?'} — altes Verhalten.`);
+    return null;
+  }
+}
+
+/** Fallback-Hinweis als Klartext: "4.0.0-beta.14 zu jung, reif ab 2026-12-13". */
+export function newerTooYoungNote(f: Pick<PinFinding, 'newerTooYoung'>): string | null {
+  const n = f.newerTooYoung;
+  if (!n) return null;
+  return `${n.version} zu jung${n.matureOn ? `, reif ab ${n.matureOn}` : ''}`;
+}
+
+/** Fallback auf ein Finding anwenden (Original merken für den Familien-Rückbau). */
+function applyFallback(f: PinFinding, fb: SoakFallbackResult, beta: boolean): void {
+  f.soakFallbackOrig = {
+    pinTarget: f.pinTarget,
+    pinTargetKind: f.pinTargetKind,
+    latestPublishedAt: f.latestPublishedAt,
+    eligibility: f.eligibility,
+    eligibilityLabel: f.eligibilityLabel,
+    ageDays: f.ageDays,
+    prereleaseHint: f.prereleaseHint,
+    prereleasePublishedAt: f.prereleasePublishedAt,
+    prereleaseEligibility: f.prereleaseEligibility,
+    prereleaseLabel: f.prereleaseLabel,
+  };
+  f.pinTarget = fb.version;
+  f.latestPublishedAt = fb.publishedAt;
+  f.eligibility = fb.el.eligibility;
+  f.eligibilityLabel = fb.el.label;
+  f.ageDays = fb.el.ageDays;
+  f.newerTooYoung = fb.newerTooYoung;
+  if (beta) {
+    f.pinTargetKind = fb.kind;
+    if (fb.kind === 'beta') {
+      f.prereleaseHint = fb.version;
+      f.prereleasePublishedAt = fb.publishedAt;
+      f.prereleaseEligibility = fb.el.eligibility;
+      f.prereleaseLabel = fb.el.label;
+    } else {
+      f.prereleaseHint = null;
+    }
+  }
+}
+
+function revertFallback(f: PinFinding): void {
+  if (!f.soakFallbackOrig) return;
+  Object.assign(f, f.soakFallbackOrig);
+  delete f.newerTooYoung;
+  delete f.soakFallbackOrig;
+}
+
+/** Payload-Familie: alle Pakete müssen dieselbe Version tragen. */
+function isPayloadFamily(pkg: string): boolean {
+  return pkg === 'payload' || pkg.startsWith('@payloadcms/');
+}
+
+/**
+ * Familien-Guard (v1.9.6): Payload-Pakete eines Manifests dürfen nicht
+ * auseinanderlaufen. Fiele der Fallback je Paket unterschiedlich aus (oder
+ * hätte ein Familienmitglied ein anderes Ziel), werden alle Fallbacks der
+ * Familie zurückgebaut (→ altes Verhalten "zu jung").
+ */
+export function enforceFamilyConsistency(findings: PinFinding[]): void {
+  const groups = new Map<string, PinFinding[]>();
+  for (const f of findings) {
+    if (!isPayloadFamily(f.pkg) || !PR_SECTIONS.includes(f.section)) continue;
+    groups.set(f.manifestPath, [...(groups.get(f.manifestPath) ?? []), f]);
+  }
+  for (const [manifest, group] of groups) {
+    const withFb = group.filter((f) => f.soakFallbackOrig);
+    if (withFb.length === 0) continue;
+    const targets = new Set(group.filter((f) => f.pinTarget).map((f) => f.pinTarget));
+    if (targets.size <= 1) continue;
+    for (const f of withFb) revertFallback(f);
+    log(`Soaking-Fallback: Payload-Familie in ${manifest} uneinheitlich — Fallback zurückgebaut.`);
+  }
+}
+
+/**
+ * Renovate-Kandidaten (v1.9.6): Renovate liefert nur die höchste Version. Zu
+ * junge npm-Kandidaten (Minor/Patch, kein Major) bekommen die neueste reife
+ * Zwischenversion im selben Major als `pinTarget` → fließt in den Renovate-PR.
+ * Fail-soft (Fehler/keine reife Version → Finding unverändert).
+ */
+export async function applyRenovateSoakingFallback(findings: PinFinding[], deps: PinDeps): Promise<void> {
+  for (const f of findings) {
+    if (f.source !== 'renovate' || f.eligibility !== 'too-young' || f.majorOrBreaking) continue;
+    if (!PR_SECTIONS.includes(f.section) || !f.latest || f.pinTarget) continue;
+    if (!semver.valid(f.current) || !semver.valid(f.latest)) continue;
+    let targetPub: string | null = null;
+    try {
+      targetPub = (await deps.publishedAt(f.pkg, f.latest)).publishedAt;
+    } catch {
+      targetPub = null;
+    }
+    const fb = await soakingFallbackVersion({
+      pkg: f.pkg,
+      current: f.current,
+      target: f.latest,
+      targetPublishedAt: targetPub ?? f.latestPublishedAt ?? null,
+      deps,
+      sameMajor: true,
+    });
+    if (!fb) continue;
+    applyFallback(f, fb, false);
+  }
 }
 
 /**
@@ -550,7 +751,7 @@ export async function applyPeerGateToFindings(
         if (typeof v === 'string' && k !== f.pkg) others[k] = v;
       }
     }
-    const conflict = await peerGate(f.pkg, f.latest, others, {
+    const conflict = await peerGate(f.pkg, f.pinTarget ?? f.latest, others, {
       peerDepsOf: deps.peerDepsOf,
       versionsOf: deps.versionsOf,
     });
@@ -619,6 +820,20 @@ export async function collectPinning(
           finding.eligibility = el.eligibility;
           finding.eligibilityLabel = el.label;
           finding.ageDays = el.ageDays;
+          // v1.9.6 Soaking-Fallback: neueste reife Zwischenversion statt "zu jung".
+          if (el.eligibility === 'too-young' && /^[\^~>=\s]*\d/.test(specStr)) {
+            const floor = semver.validRange(specStr) ? semver.minVersion(specStr)?.version : null;
+            if (floor) {
+              const fb = await soakingFallbackVersion({
+                pkg,
+                current: floor,
+                target: latest,
+                targetPublishedAt: pub.publishedAt,
+                deps,
+              });
+              if (fb) applyFallback(finding, fb, false);
+            }
+          }
         }
         // Beta-Kanal (v1.8.0): Pakete, die BEREITS auf einem Pre-Release
         // stehen, bekommen ein echtes Update-Ziel — beta → beta (neueres Beta
@@ -646,6 +861,18 @@ export async function collectPinning(
               finding.prereleaseEligibility = el.eligibility;
               finding.prereleaseLabel = el.label;
             }
+            // v1.9.6 Soaking-Fallback: neuestes Ziel zu jung → neueste reife
+            // Zwischenversion im selben Kanal (beta.14 jung → beta.13 reif).
+            if (el.eligibility === 'too-young') {
+              const fb = await soakingFallbackVersion({
+                pkg,
+                current: betaBase,
+                target: up.target,
+                targetPublishedAt: pub.publishedAt,
+                deps,
+              });
+              if (fb) applyFallback(finding, fb, true);
+            }
           } else if (floating) {
             // Kein neueres Ziel: floating Pre-Release trotzdem auf die
             // Kanal-Untergrenze pinnen (Pinning-Policy: keine Ranges).
@@ -666,7 +893,8 @@ export async function collectPinning(
               if (typeof v === 'string' && k !== pkg) others[k] = v;
             }
           }
-          const conflict = await peerGate(pkg, latest, others, {
+          // v1.9.6: der Fallback-Kandidat (falls gesetzt) läuft durchs Peer-Gate.
+          const conflict = await peerGate(pkg, finding.pinTarget ?? latest, others, {
             peerDepsOf: deps.peerDepsOf,
             versionsOf: deps.versionsOf,
           });
@@ -675,6 +903,7 @@ export async function collectPinning(
             if (conflict.fallback) {
               // Ausweichen: Range-konforme Version pinnt die dep, ohne deren
               // Peer-Vertrag zu brechen. `latest` bleibt informativ erhalten.
+              if (finding.pinTarget !== conflict.fallback) delete finding.newerTooYoung;
               finding.pinTarget = conflict.fallback;
               if (conflict.fallback !== finding.current) {
                 const pub = await deps.publishedAt(pkg, conflict.fallback);
@@ -707,12 +936,16 @@ export async function collectPinning(
       // Renovate-Bump in eine fremde Peer-Range bricht `npm ci` genauso
       // (gleicher ERESOLVE-Klassiker wie graphql/payload).
       const bumped = renovateToPinFindings(repoDir, ren.candidates, findings);
+      // v1.9.6: zu junge Renovate-Ziele → neueste reife Zwischenversion (fail-soft).
+      await applyRenovateSoakingFallback(bumped, deps);
       await applyPeerGateToFindings(bumped, repoDir, deps);
       findings.push(...bumped);
     } else if (ren.note) {
       log(`Renovate ${repo.name}: ${ren.note}`);
     }
   }
+
+  enforceFamilyConsistency(findings);
 
   const fixable: PinFinding[] = [];
   for (const f of findings) {
@@ -878,6 +1111,8 @@ export async function applyPins(
       const peerSuffix = f.peerConflict
         ? `, Peer-Ausweichen: ${f.peerConflict.dep}@${f.peerConflict.depVersion} requires ${f.peerConflict.range} (latest wäre ${f.latest})`
         : '';
+      const soakNote = newerTooYoungNote(f);
+      const soakSuffix = soakNote ? `, Soaking-Fallback (${soakNote})` : '';
       const betaSuffix = f.betaPin
         ? f.pinTargetKind === 'stable'
           ? ', Beta-Kanal abgeschlossen (beta → stable)'
@@ -890,7 +1125,7 @@ export async function applyPins(
           semver.major(semver.coerce(target) ?? '0.0.0') !== semver.major(semver.coerce(f.current) ?? '0.0.0')
             ? ', ⚠️ major jump'
             : ''
-        }${peerSuffix}${betaSuffix})`
+        }${peerSuffix}${betaSuffix}${soakSuffix})`
       );
     }
     if (fileBumped.length === 0) continue;
@@ -1011,7 +1246,8 @@ function pinsPrBody(
     );
     for (const f of betaBumps) {
       const kind = f.pinTargetKind === 'stable' ? 'beta → stable' : 'beta → beta';
-      lines.push(`- \`${f.pkg}\`: ${f.current} → ${f.pinTarget} (${kind}, ${f.eligibilityLabel ?? '?'})`);
+      const ty = newerTooYoungNote(f);
+      lines.push(`- \`${f.pkg}\`: ${f.current} → ${f.pinTarget} (${kind}, ${f.eligibilityLabel ?? '?'}${ty ? `; ${ty}` : ''})`);
     }
   }
   const peerSkipped = findings.filter(

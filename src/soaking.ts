@@ -37,6 +37,14 @@ export function soakingMinAgeDays(): number {
   return n;
 }
 
+/** "reif ab YYYY-MM-DD" = Publish-Datum + Soaking-Fenster. */
+export function matureOnDate(publishedAt: string | null, minAge: number = soakingMinAgeDays()): string | null {
+  if (!publishedAt) return null;
+  const t = Date.parse(publishedAt);
+  if (!Number.isFinite(t)) return null;
+  return new Date(t + minAge * 86_400_000).toISOString().slice(0, 10);
+}
+
 /** Alter in ganzen Tagen zwischen `publishedAt` und `now` (ISO-8601). */
 export function ageInDays(publishedAt: string | null, now: Date = new Date()): number | null {
   if (!publishedAt) return null;
