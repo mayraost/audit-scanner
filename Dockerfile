@@ -9,7 +9,7 @@
 # gemeldet — der CVE-Scan des Digests bleibt aus (unveränderlich). Ein Trivy-
 # Bump kommt daher als Report-Fund, aber bewusst ohne Auto-PR.
 
-FROM node:26.15.0-alpine3.24 AS build
+FROM node:26.15.0-alpine3.25 AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=npm,target=/root/.npm npm ci
@@ -17,12 +17,12 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN ./node_modules/.bin/tsc
 
-FROM node:26.15.0-alpine3.24 AS deps-prod
+FROM node:26.15.0-alpine3.25 AS deps-prod
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=npm,target=/root/.npm npm ci --omit=dev
 
-FROM node:26.15.0-alpine3.24 AS runner
+FROM node:26.15.0-alpine3.25 AS runner
 ENV NODE_ENV=production
 ENV TZ=Europe/Berlin
 ENV TRIVY_CACHE_DIR=/app/.cache/trivy
