@@ -10,6 +10,7 @@ import { entriesForRepo, removeEntry, upsertEntry, type State, type StateFinding
 import {
   AUDIT_BRANCH,
   HIGH_BRANCH,
+  RENOVATE_BRANCH,
   LEGACY_BRANCH_RE,
   defaultBranchDeps,
   defaultFileDeps,
@@ -33,6 +34,8 @@ export interface PublishPlan {
 export interface PublishResult {
   highPr?: FixResult;
   auditPr?: FixResult;
+  /** v1.9.3: Low-Prio-PR `renovate-audit-updates`. */
+  renovatePr?: FixResult;
 }
 
 /** Mehrere Appliers auf EINEM Branch; ein Fehler blockiert die anderen nicht. */
@@ -79,8 +82,11 @@ export async function publishUpdates(
   if (high.length > 0) highParts.push(() => applyImageBumps(repo, HIGH_BRANCH, high, deps.files));
 
   const auditParts: Array<() => Promise<ApplyResult>> = [];
-  if (plan.pins.length > 0) {
-    auditParts.push(() => applyPins(repo, AUDIT_BRANCH, plan.pins, { ...pinDeps(), ...deps.files }));
+  // v1.9.3: Renovate-Vorschläge (Low-Prio) in eigenem Branch/PR, Floating-/Beta-Pins bleiben im Audit-PR.
+  const renovatePins = plan.pins.filter((p) => p.source === 'renovate');
+  const auditPins = plan.pins.filter((p) => p.source !== 'renovate');
+  if (auditPins.length > 0) {
+    auditParts.push(() => applyPins(repo, AUDIT_BRANCH, auditPins, { ...pinDeps(), ...deps.files }));
   }
   if (rest.length > 0) auditParts.push(() => applyImageBumps(repo, AUDIT_BRANCH, rest, deps.files));
 
@@ -101,10 +107,23 @@ export async function publishUpdates(
     deps.branch
   );
 
+  const renovatePr = await syncUpdatePr(
+    repo,
+    RENOVATE_BRANCH,
+    renovatePins.length > 0
+      ? {
+          title: 'chore(cve-audit): renovate dependency updates (low priority)',
+          apply: () => applyPins(repo, RENOVATE_BRANCH, renovatePins, { ...pinDeps(), ...deps.files }),
+        }
+      : null,
+    deps.branch
+  );
+
   record(state, repo.name, highPr, 'cve', stateFindings(plan.fixes));
-  record(state, repo.name, auditPr, plan.pins.length > 0 ? 'pins' : 'image', []);
+  record(state, repo.name, auditPr, auditPins.length > 0 ? 'pins' : 'image', []);
+  record(state, repo.name, renovatePr, 'pins', []);
   await closeLegacyPrs(repo, state, { highPr, auditPr }, deps.branch);
-  return { highPr, auditPr };
+  return { highPr, auditPr, renovatePr };
 }
 
 function stateFindings(fixes: FixFinding[]): StateFinding[] {
