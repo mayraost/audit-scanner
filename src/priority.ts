@@ -22,6 +22,8 @@ export interface PriorityGroup {
   repos: string[];
   /** PR-Link — Gruppen mit Link werden nie über Repos zusammengelegt. */
   url?: string;
+  /** v1.9.8: Unterzeilen (je Repo gebündelt: Payload ×9, Storybook ×4, Alpine …). */
+  details?: string[];
 }
 
 export const PRIORITY_TELEGRAM_MAX_LINES = 15;
@@ -60,6 +62,14 @@ export function classifyPriority(
     } else {
       out.push({ bucket, text, repos: repo ? [repo] : [], url });
     }
+  };
+  const addDetail = (bucket: Bucket, repo: string, text: string): void => {
+    let g = out.find((x) => x.bucket === bucket && x.repos.length === 1 && x.repos[0] === repo && x.text === '\u0000details');
+    if (!g) {
+      g = { bucket, text: '\u0000details', repos: [repo], details: [] };
+      out.push(g);
+    }
+    g.details!.push(text);
   };
   const seenUrls = new Set<string>();
   const min = soakingMinAgeDays();
@@ -110,6 +120,12 @@ export function classifyPriority(
       seenUrls.add(ap.prUrl);
       const st = ap.status === 'created' ? 'neu' : ap.status === 'updated' ? 'aktualisiert' : 'offen';
       add('nice', r.name, `Update-PR (${st}, Pins/Image-Updates)`, ap.prUrl);
+    }
+  }
+  for (const r of report.repos) {
+    const ap = r.auditPr;
+    if (ap?.status === 'skipped' && /Lockfile-Regen/.test(ap.note ?? '')) {
+      add('nice', r.name, 'Update-PR blockiert (Lockfile-Regen fehlgeschlagen)');
     }
   }
   for (const rem of report.pinsReminders) {
@@ -183,35 +199,82 @@ export function classifyPriority(
   }
 
   // --- Pins / Beta / Renovate ---
+  // v1.9.8: je Repo gebündelt; Pakete derselben Familie (Payload, Storybook) mit gleichem
+  // Sprung stehen in EINER Zeile (`Payload ×9: 4.0.0-beta.11 → 4.0.0-beta.13`).
+  const familyOf = (pkg: string): string =>
+    pkg === 'payload' || pkg.startsWith('@payloadcms/') ? 'Payload'
+    : pkg === 'storybook' || pkg.startsWith('@storybook/') ? 'Storybook'
+    : pkg;
   for (const r of report.repos) {
+    const fam = new Map<string, { names: string[]; from: string; to: string; ty: string | null }>();
     for (const p of r.pins ?? []) {
       // v1.9.6: zu junge npm-Packages erscheinen NICHT im Kurzreport/Telegram
       // (Details bleiben in der Pinning-Tabelle). Soaking-Fallback: reifes
       // Zwischenziel wird als PR-fähig gezeigt, plus Hinweis auf die neuere.
       if (p.betaPin && p.pinTarget && p.eligibility === 'eligible') {
         const ty = newerTooYoungNote(p);
-        add('nice', r.name, `Beta: ${p.pkg} ${p.current} → ${p.pinTarget}${ty ? ` (${ty})` : ''}`);
+        const key = `${familyOf(p.pkg)}|${p.current}|${p.pinTarget}|${ty ?? ''}`;
+        const g = fam.get(key) ?? { names: [], from: p.current, to: p.pinTarget, ty };
+        g.names.push(p.pkg);
+        fam.set(key, g);
       }
+    }
+    for (const [key, g] of fam) {
+      const label = g.names.length > 1 ? `${key.split('|')[0]} ×${g.names.length}` : g.names[0]!;
+      addDetail('nice', r.name, `${label}: ${g.from} → ${g.to}${g.ty ? ` (${g.ty})` : ''}`);
     }
   }
   // Renovate (v1.9.3): je Repo sichtbar. PR-fähig = Minor/Patch (Major nur Report).
   for (const r of report.repos) {
     const rnv = (r.pins ?? []).filter((p) => p.source === 'renovate');
     if (rnv.length === 0) continue;
-    const other = rnv.filter((p) => !isRenovatePrable(p));
-    const npm = rnv.filter((p) => isRenovatePrable(p));
-    const majors = npm.filter((p) => p.majorOrBreaking);
-    const rest = npm.filter((p) => !p.majorOrBreaking);
-    // v1.9.6: zu junge Packages nicht zählen/zeigen; leere Zeile entfällt.
-    const ready = rest.filter((p) => p.eligibility !== 'too-young').length;
-    const parts: string[] = [];
-    if (ready > 0) parts.push(`${ready} Minor/Patch`);
-    if (majors.length > 0) parts.push(`${majors.length} Major (nur Report)`);
-    if (other.length > 0) parts.push(`${other.length} Overrides/Engines/Compose (nur Report)`);
-    if (parts.length === 0) continue;
-    add('low', r.name, `Renovate-Vorschläge: ${parts.join(', ')}`);
+    // v1.9.8: nur Handlungsrelevantes. Major/Overrides/Engines/Compose (nur Report) und zu
+    // junge Pakete stehen ausschließlich in den report.md-Tabellen.
+    const ready = rnv.filter((p) => isRenovatePrable(p) && !p.majorOrBreaking && p.eligibility !== 'too-young').length;
+    if (ready === 0) continue;
+    if (r.renovatePr?.prUrl && ['created', 'updated', 'exists'].includes(r.renovatePr.status)) continue; // PR-Zeile zeigt es schon
+    const blocked = r.renovatePr?.status === 'skipped' && /Lockfile-Regen/.test(r.renovatePr.note ?? '');
+    add('low', r.name, `Renovate: ${ready} Minor/Patch${blocked ? ' — PR blockiert (Lockfile-Regen fehlgeschlagen)' : ''}`);
   }
-  return out;
+  return bundlePerRepo(out);
+}
+
+/**
+ * v1.9.8: 🟢/⚪ je Repo EIN Eintrag (alphabetisch): PR-/Status-Zeile oben, darunter die
+ * Unterzeilen (Familien, Images, Alpine). Gruppen über mehrere Repos (identischer Befund)
+ * bleiben unverändert stehen.
+ */
+function bundlePerRepo(groups: PriorityGroup[]): PriorityGroup[] {
+  const res: PriorityGroup[] = [];
+  for (const bucket of ORDER) {
+    const inB = groups.filter((g) => g.bucket === bucket);
+    if (bucket === 'urgent' || bucket === 'waiting') {
+      res.push(...inB);
+      continue;
+    }
+    const multi = inB.filter((g) => g.repos.length !== 1);
+    const byRepo = new Map<string, PriorityGroup[]>();
+    for (const g of inB.filter((x) => x.repos.length === 1)) {
+      byRepo.set(g.repos[0]!, [...(byRepo.get(g.repos[0]!) ?? []), g]);
+    }
+    for (const repo of [...byRepo.keys()].sort()) {
+      const gs = byRepo.get(repo)!;
+      const head = gs.find((g) => g.url) ?? gs.find((g) => g.text !== '\u0000details');
+      const rest: string[] = [];
+      for (const g of gs) {
+        if (g === head) continue;
+        if (g.text !== '\u0000details') rest.push(g.text);
+        rest.push(...(g.details ?? []));
+      }
+      if (head && head.text !== '\u0000details') {
+        res.push({ bucket, text: head.text, repos: [repo], url: head.url, details: [...(head.details ?? []), ...rest] });
+      } else {
+        res.push({ bucket, text: bucket === 'low' ? 'Renovate' : 'Updates (kein PR)', repos: [repo], details: rest });
+      }
+    }
+    res.push(...multi);
+  }
+  return res;
 }
 
 function reposText(repos: string[], md: boolean): string {
@@ -222,6 +285,10 @@ function reposText(repos: string[], md: boolean): string {
 
 function groupLine(g: PriorityGroup, md: boolean): string {
   const star = md ? '' : '*';
+  if (g.details && g.details.length > 0 && g.repos.length === 1) {
+    const head = `• ${star}${g.repos[0]}${star}: ${g.text}${g.url ? ` → ${g.url}` : ''}`;
+    return [head, ...g.details.map((d) => `    ↳ ${d}`)].join('\n');
+  }
   if (g.repos.length === 0) return `• ${g.text}${g.url ? ` → ${g.url}` : ''}`;
   if (g.repos.length === 1) return `• ${star}${g.repos[0]}${star}: ${g.text}${g.url ? ` → ${g.url}` : ''}`;
   return `• ${g.text} — ${reposText(g.repos, md)}`;
@@ -234,7 +301,9 @@ export function priorityTelegramLines(groups: PriorityGroup[]): string[] {
     const gs = groups.filter((g) => g.bucket === b);
     if (gs.length === 0) continue;
     lines.push(TITLES[b]);
-    for (const g of gs.slice(0, PRIORITY_TELEGRAM_MAX_LINES)) lines.push(`  ${trimTo(groupLine(g, false), 200)}`);
+    for (const g of gs.slice(0, PRIORITY_TELEGRAM_MAX_LINES)) {
+      for (const l of groupLine(g, false).split('\n')) lines.push(`  ${trimTo(l, 200)}`);
+    }
     if (gs.length > PRIORITY_TELEGRAM_MAX_LINES) lines.push(`  … +${gs.length - PRIORITY_TELEGRAM_MAX_LINES} weitere (Report)`);
     lines.push('');
   }
@@ -253,7 +322,10 @@ export function priorityMarkdownLines(groups: PriorityGroup[]): string[] {
     const gs = groups.filter((g) => g.bucket === b);
     if (gs.length === 0) continue;
     lines.push(`**${TITLES[b]}**`, '');
-    for (const g of gs) lines.push(`- ${groupLine(g, true).slice(2)}`);
+    for (const g of gs) {
+      const [first, ...more] = groupLine(g, true).split('\n');
+      lines.push(`- ${first!.slice(2)}`, ...more.map((m) => `  ${m.trim().replace(/^↳/, '-')}`));
+    }
     lines.push('');
   }
   return lines;

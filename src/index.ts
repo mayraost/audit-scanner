@@ -673,7 +673,7 @@ function priorityTest(): number {
     { ...fakeRepo('repo-b', [alpImg, fakeImage('python:3.14.1-slim', 5, 0, ['Dockerfile'])]), auditPr: { status: 'exists', prUrl: 'https://github.com/mayraost/repo-b/pull/2', branch: 'audit-updates' } },
   ]);
   const gm = classifyPriority(mixed);
-  const has = (b: string, re: RegExp): boolean => gm.some((g) => g.bucket === b && re.test(g.text));
+  const has = (b: string, re: RegExp): boolean => gm.some((g) => g.bucket === b && re.test([g.text, ...(g.details ?? [])].join('\n')));
   check('🔴 High/Critical-PR', has('urgent', /High\/Critical-PR \(neu\)/));
   check('🔴 Critical-Image mit neuerem Tag', has('urgent', /node:22\.23\.5-slim \[H57\/C2\] → Pin auf neueren Tag/));
   check('🟢 Update-PR', has('nice', /Update-PR/));
@@ -713,22 +713,22 @@ function priorityTest(): number {
   const rr = { ...fakeRepo('repo-r', []), pins: [rp('a', false), rp('b', false), rp('c', false, true), rp('d', true)], renovatePr: { status: 'created' as const, prUrl: 'https://github.com/mayraost/repo-r/pull/9', branch: 'renovate-audit-updates', bumped: ['a', 'b'] } };
   const gr = classifyPriority(fakeReport([rr]));
   check('⚪ Renovate-PR in Low prio', gr.some((g) => g.bucket === 'low' && /Renovate-PR \(neu, 2 Updates\)/.test(g.text) && g.url?.endsWith('/pull/9')), JSON.stringify(gr));
-  check('⚪ Renovate je Repo: 2 Minor/Patch, 1 Major, KEIN "zu jung" (v1.9.6)', gr.some((g) => g.bucket === 'low' && /^Renovate-Vorschläge: 2 Minor\/Patch, 1 Major \(nur Report\)$/.test(g.text)) && !gr.some((g) => /zu jung/.test(g.text)), JSON.stringify(gr.map((g) => g.text)));
+  check('⚪ Renovate je Repo: nur 2 Minor/Patch, kein Major/zu jung im Kurzreport (v1.9.8)', gr.some((g) => g.bucket === 'low' && /Renovate-PR \(neu, 2 Updates\)/.test(g.text)) && !gr.some((g) => /zu jung|Major|nur Report/.test([g.text, ...(g.details ?? [])].join(' '))), JSON.stringify(gr.map((g) => g.text)));
   // v1.9.6: zu junge npm-Packages nirgends in Telegram/Kurzübersicht; leere Repo-Zeile entfällt.
   const onlyYoung = { ...fakeRepo('repo-y', []), pins: [rp('a', false, true), { ...rp('b', false, true), betaPin: true, pinTarget: '2.0.0-beta.2', current: '2.0.0-beta.1' }] };
   const gy = classifyPriority(fakeReport([onlyYoung]));
   check('npm zu jung → weder ⏳ noch Renovate-Zeile', gy.length === 0, JSON.stringify(gy.map((g) => g.text)));
   const fbPin = { ...rp('payload', false), source: 'pinning' as const, betaPin: true, current: '4.0.0-beta.11', pinTarget: '4.0.0-beta.13', newerTooYoung: { version: '4.0.0-beta.14', ageDays: 2, matureOn: '2026-12-13' } };
   const gf = classifyPriority(fakeReport([{ ...fakeRepo('repo-f', []), pins: [fbPin] }]));
-  check('Soaking-Fallback: 🟢 Ziel + Hinweis neuere zu junge, keine ⏳-Zeile', gf.length === 1 && gf[0]?.bucket === 'nice' && /payload 4\.0\.0-beta\.11 → 4\.0\.0-beta\.13 \(4\.0\.0-beta\.14 zu jung, reif ab 2026-12-13\)/.test(gf[0].text), JSON.stringify(gf.map((g) => g.text)));
+  check('Soaking-Fallback: 🟢 Ziel + Hinweis neuere zu junge, keine ⏳-Zeile', gf.length === 1 && gf[0]?.bucket === 'nice' && /payload: 4\.0\.0-beta\.11 → 4\.0\.0-beta\.13 \(4\.0\.0-beta\.14 zu jung, reif ab 2026-12-13\)/.test((gf[0].details ?? []).join('\n')), JSON.stringify(gf));
   const tr = telegramBody(fakeReport([rr]), true, []);
   check('⚪ Telegram: Low-prio-Block nach 🟢, vor ⏳', /⚪ Low prio/.test(tr) && !/🔴/.test(tr), tr);
   const rc = { ...rp('img', false), manifestPath: 'docker-compose.local.yml' };
   const gx = classifyPriority(fakeReport([{ ...fakeRepo('repo-x', []), pins: [rp('a', false), rc] }]));
-  check('⚪ Nicht-npm-Renovate nur Report, nicht als Minor/Patch', gx.some((g) => g.bucket === 'low' && /^Renovate-Vorschläge: 1 Minor\/Patch, 1 Overrides\/Engines\/Compose \(nur Report\)$/.test(g.text)), JSON.stringify(gx.map((g) => g.text)));
+  check('⚪ Nicht-npm-Renovate zählt nicht (nur Report, nicht im Kurzreport)', gx.some((g) => g.bucket === 'low' && /^Renovate: 1 Minor\/Patch$/.test(g.text)) && !gx.some((g) => /Compose|nur Report/.test(g.text)), JSON.stringify(gx.map((g) => g.text)));
   const ro = { ...rp('dompurify', false), depType: 'overrides' };
   const go = classifyPriority(fakeReport([{ ...fakeRepo('repo-o', []), pins: [rp('a', false), ro] }]));
-  check('⚪ Renovate overrides/engines nur Report', go.some((g) => g.bucket === 'low' && /1 Minor\/Patch, 1 Overrides\/Engines\/Compose \(nur Report\)/.test(g.text)), JSON.stringify(go.map((g) => g.text)));
+  check('⚪ Renovate overrides/engines zählt nicht', go.some((g) => g.bucket === 'low' && /^Renovate: 1 Minor\/Patch$/.test(g.text)), JSON.stringify(go.map((g) => g.text)));
   check('variantDrift: alpine → bookworm ist kein Drift', variantDriftTag('26.15.0-alpine3.25', ['26.15.0-alpine3.25', '26.15.0-bookworm', '26.15.0-bookworm-slim']) === null);
   check('variantDrift: slim → slim-trixie bleibt Drift', variantDriftTag('22.23.5-slim', ['22.23.5-slim', '22.23.5-bookworm-slim']) !== null);
 
