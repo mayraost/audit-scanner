@@ -69,6 +69,11 @@ function splitImagePlan(plan: PublishPlan): { high: ImageBumpPlan[]; rest: Image
   return { high: pick(true), rest: pick(false) };
 }
 
+/** `package.json` (Root oder Unterordner) — nur dort kann applyPins schreiben. */
+export function isNpmManifest(manifestPath: string): boolean {
+  return /(^|\/)package\.json$/.test(manifestPath);
+}
+
 export async function publishUpdates(
   repo: RepoInfo,
   plan: PublishPlan,
@@ -83,7 +88,8 @@ export async function publishUpdates(
 
   const auditParts: Array<() => Promise<ApplyResult>> = [];
   // v1.9.3: Renovate-Vorschläge (Low-Prio) in eigenem Branch/PR, Floating-/Beta-Pins bleiben im Audit-PR.
-  const renovatePins = plan.pins.filter((p) => p.source === 'renovate');
+  // Nur npm-`package.json`: andere Renovate-Manager (compose, pnpm-workspace, …) sind report-only.
+  const renovatePins = plan.pins.filter((p) => p.source === 'renovate' && isNpmManifest(p.manifestPath));
   const auditPins = plan.pins.filter((p) => p.source !== 'renovate');
   if (auditPins.length > 0) {
     auditParts.push(() => applyPins(repo, AUDIT_BRANCH, auditPins, { ...pinDeps(), ...deps.files }));

@@ -9,6 +9,7 @@
 import type { ImageVulnFinding, Report } from './scan.js';
 import { alpineNote, imageVulnTelegramAdvice, shortImageRef, upstreamNewerOnly } from './scan.js';
 import { soakingMinAgeDays } from './soaking.js';
+import { isNpmManifest } from './publish.js';
 import { RENOVATE_BRANCH } from './update-branch.js';
 
 export type Bucket = 'urgent' | 'nice' | 'low' | 'waiting';
@@ -196,14 +197,17 @@ export function classifyPriority(
   for (const r of report.repos) {
     const rnv = (r.pins ?? []).filter((p) => p.source === 'renovate');
     if (rnv.length === 0) continue;
-    const majors = rnv.filter((p) => p.majorOrBreaking);
-    const rest = rnv.filter((p) => !p.majorOrBreaking);
+    const other = rnv.filter((p) => !isNpmManifest(p.manifestPath));
+    const npm = rnv.filter((p) => isNpmManifest(p.manifestPath));
+    const majors = npm.filter((p) => p.majorOrBreaking);
+    const rest = npm.filter((p) => !p.majorOrBreaking);
     const young = rest.filter((p) => p.eligibility === 'too-young').length;
     const ready = rest.length - young;
     const parts: string[] = [];
     if (ready > 0) parts.push(`${ready} Minor/Patch`);
     if (young > 0) parts.push(`${young} zu jung`);
     if (majors.length > 0) parts.push(`${majors.length} Major (nur Report)`);
+    if (other.length > 0) parts.push(`${other.length} Image/Compose/Workspace (nur Report)`);
     add('low', r.name, `Renovate-Vorschläge: ${parts.join(', ')}`);
   }
   return out;

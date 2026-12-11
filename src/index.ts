@@ -680,6 +680,9 @@ function priorityTest(): number {
   check('⚪ Renovate je Repo: 2 Minor/Patch, 1 zu jung, 1 Major', gr.some((g) => g.bucket === 'low' && /2 Minor\/Patch, 1 zu jung, 1 Major \(nur Report\)/.test(g.text)), JSON.stringify(gr.map((g) => g.text)));
   const tr = telegramBody(fakeReport([rr]), true, []);
   check('⚪ Telegram: Low-prio-Block nach 🟢, vor ⏳', /⚪ Low prio/.test(tr) && !/🔴/.test(tr), tr);
+  const rc = { ...rp('img', false), manifestPath: 'docker-compose.local.yml' };
+  const gx = classifyPriority(fakeReport([{ ...fakeRepo('repo-x', []), pins: [rp('a', false), rc] }]));
+  check('⚪ Nicht-npm-Renovate nur Report, nicht als Minor/Patch', gx.some((g) => g.bucket === 'low' && /^Renovate-Vorschläge: 1 Minor\/Patch, 1 Image\/Compose\/Workspace \(nur Report\)$/.test(g.text)), JSON.stringify(gx.map((g) => g.text)));
   check('variantDrift: alpine → bookworm ist kein Drift', variantDriftTag('26.15.0-alpine3.25', ['26.15.0-alpine3.25', '26.15.0-bookworm', '26.15.0-bookworm-slim']) === null);
   check('variantDrift: slim → slim-trixie bleibt Drift', variantDriftTag('22.23.5-slim', ['22.23.5-slim', '22.23.5-bookworm-slim']) !== null);
 
