@@ -90,12 +90,16 @@ export interface RepoResult {
   pins?: PinFinding[];
   /** PR `audit-updates` (Pins + Image-Updates ohne High/Critical). */
   auditPr?: FixResult;
+  /** PR `renovate-audit-updates` (Low-Prio, Renovate-Vorschläge, v1.9.3). */
+  renovatePr?: FixResult;
 }
 
 export interface ReminderInfo {
   repo: string;
   prUrl: string;
   prNumber: number;
+  /** v1.9.3: Update-Branch (unterscheidet Renovate-Low-Prio von Pins). */
+  branch?: string;
   ageDays: number;
   createdAt: string;
   findings: StateFinding[]; // offene CVEs (ghsaId + package) laut State-Eintrag
@@ -346,6 +350,7 @@ export async function runScan(opts: {
           const published = await publishUpdates(repo, { fixes, imagePlan, vulnerableImages, pins }, state);
           result.highPr = published.highPr;
           result.auditPr = published.auditPr;
+          result.renovatePr = published.renovatePr;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -607,6 +612,7 @@ function collectReminders(state: State, now = new Date()): ReminderInfo[] {
         repo,
         prUrl: entry.prUrl,
         prNumber: entry.prNumber,
+        branch: entry.branch,
         ageDays: ageDays(entry, now),
         createdAt: entry.createdAt,
         findings: entry.findings,
@@ -835,6 +841,7 @@ function renderMarkdown(report: Report): string {
     for (const [label, pr] of [
       ['High/Critical-PR', r.highPr],
       ['Update-PR', r.auditPr],
+      ['Renovate-PR (Low-Prio)', r.renovatePr],
     ] as const) {
       if (pr?.prUrl) lines.push('', `${label}: ${pr.prUrl} (${pr.status})`);
       if (pr?.status === 'failed') lines.push('', `⚠️ ${label} (${pr.branch}) fehlgeschlagen: ${pr.note ?? '?'}`);

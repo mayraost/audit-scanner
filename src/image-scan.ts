@@ -593,6 +593,9 @@ export function variantDriftTag(currentTag: string, tags: string[]): string | nu
         // Der variantenlose Tag (z. B. `26.13.0`) ist KEIN Drift — das ist
         // derselbe Stand ohne OS-Suffix, kein alternatives Base-Image.
         c.sem.variant !== '' &&
+        // v1.9.3: Alpine → Debian/andere Distro ist kein Update-Hinweis (Rauschen:
+        // `alpine3.25` → `bookworm`); Drift gilt nur ohne Alpine im aktuellen Tag.
+        !(alpineOf(currentTag) !== null && alpineOf(c.tag) === null) &&
         c.sem.comps === cur.comps && semver.eq(c.ver, curVer) &&
         // v1.9.2: eine ÄLTERE Alpine-Minor ist kein Drift (Pin alpine3.25 vs.
         // Tag alpine3.24 war irreführend) — nur gleich/neuer bzw. andere Distro.

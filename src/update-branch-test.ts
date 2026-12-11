@@ -2,7 +2,7 @@
 // Ausführung: `npm run update-branch-test`.
 
 import { publishUpdates, type PublishPlan } from './publish.js';
-import { AUDIT_BRANCH, HIGH_BRANCH, type BranchDeps, type FileDeps } from './update-branch.js';
+import { AUDIT_BRANCH, HIGH_BRANCH, RENOVATE_BRANCH, type BranchDeps, type FileDeps } from './update-branch.js';
 import type { FixFinding } from './fix-pr.js';
 import type { PinFinding } from './pinning.js';
 import type { RepoInfo } from './inventory.js';
@@ -150,6 +150,19 @@ export async function updateBranchTest(): Promise<number> {
     publishUpdates(REPO, { ...EMPTY, ...plan }, state, { branch: gh, files: gh });
   const deps = (gh: FakeGitHub, branch: string): Record<string, string> =>
     (JSON.parse(gh.file(branch, 'package.json') || '{}') as { dependencies?: Record<string, string> }).dependencies ?? {};
+
+  // v1.9.3: Renovate-Pins → eigener Branch/PR, Floating-Pins bleiben im Audit-PR
+  {
+    const gh = new FakeGitHub(FILES);
+    const state: State = { prs: {} };
+    const rnv = { ...pin('lodash', '^4.17.0', '4.17.21'), source: 'renovate' as const };
+    const d = await run(gh, { pins: [rnv, pin('express', '^4.0.0', '4.18.0')] }, state);
+    check('R1 Renovate-Pin: eigener PR auf renovate-audit-updates', d.renovatePr?.status === 'created' && d.renovatePr.branch === RENOVATE_BRANCH, d.renovatePr?.status);
+    check('R1 Floating-Pin bleibt im audit-updates-PR', d.auditPr?.status === 'created' && d.auditPr.branch === AUDIT_BRANCH);
+    check('R1 zwei getrennte PRs', gh.prs.length === 2 && d.renovatePr?.prNumber !== d.auditPr?.prNumber);
+    const d2 = await run(gh, { pins: [pin('express', '^4.0.0', '4.18.0')] }, state);
+    check('R2 ohne Renovate-Plan: Renovate-PR bleibt offen (nur Merge)', d2.renovatePr?.status === 'exists' || d2.renovatePr?.status === 'updated', d2.renovatePr?.status);
+  }
 
   // Tag 1 + Tag 2: fester Branch, ein PR, main wird reingemergt
   {

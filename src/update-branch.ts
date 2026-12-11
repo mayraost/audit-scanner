@@ -10,6 +10,8 @@ import type { RepoInfo } from './inventory.js';
 
 export const AUDIT_BRANCH = 'audit-updates';
 export const HIGH_BRANCH = 'high-audit-updates';
+/** Low-Prio: Renovate-Vorschläge (v1.9.3) — eigener Branch/PR, getrennt von Pins/Images. */
+export const RENOVATE_BRANCH = 'renovate-audit-updates';
 /** Datierte Branches der Versionen bis 1.8.x. */
 export const LEGACY_BRANCH_RE = /^cve-audit\/(fixes|images|pins)-\d{4}-\d{2}-\d{2}$/;
 /** Nur Commits mit diesem Präfix gelten als Scanner-Commits (dürfen verworfen werden). */
