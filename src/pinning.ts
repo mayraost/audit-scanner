@@ -60,6 +60,8 @@ export interface PinFinding {
   current: string;
   /** dist-tags.latest der npm-Registry (null = lookup fehlgeschlagen). */
   latest: string | null;
+  /** v1.9.7: Renovate-depType (dependencies/devDependencies/overrides/engines/…). */
+  depType?: string;
   section: PinSection;
   /** Repo-relativer package.json-Pfad (z. B. apps/web/package.json). */
   manifestPath: string;
@@ -281,7 +283,17 @@ export async function npmPackument(pkg: string): Promise<PackumentView | null> {
     // Pkg-Namen sind restriktives Charset ([a-z0-9@/._-]) → direkt in URL ok;
     // scoped '@scope/name' mit unverschlüsseltem Slash (npm-Registry-Konvention).
     const res = await fetch(`https://registry.npmjs.org/${pkg}`, { signal: AbortSignal.timeout(10_000) });
-    if (res.ok) out = (await res.json()) as PackumentView;
+    if (res.ok) {
+      // v1.9.7: nur dist-tags/time/peerDependencies behalten — das volle Packument
+      // (dist, dependencies, readme … je Version) hielt bei Payload & Co. hunderte MB
+      // im Cache (Heap-Peak 804 MB im echten Lauf).
+      const full = (await res.json()) as NpmPackument;
+      const versions: Record<string, { peerDependencies?: Record<string, string> }> = {};
+      for (const [v, meta] of Object.entries(full.versions ?? {})) {
+        versions[v] = meta?.peerDependencies ? { peerDependencies: meta.peerDependencies } : {};
+      }
+      out = { 'dist-tags': full['dist-tags'], time: full.time, versions: full.versions ? versions : undefined };
+    }
   } catch (err) {
     log(`npm-Latest-Lookup fehlgeschlagen für ${pkg}: ${err instanceof Error ? err.message : '?'}`);
   }
@@ -613,6 +625,7 @@ function mapRenovateCandidates(
       manifestPath: rel,
       severity: section === 'dependencies' ? 'warn' : 'info',
       source: 'renovate',
+      depType: c.depType,
       updateType: c.updateType,
       releaseAgeDays: c.ageDays,
       ...renovateSoaking(c),
