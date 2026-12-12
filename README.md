@@ -566,7 +566,7 @@ Container-Name ändert sich pro Deploy:
 
 ```sh
 docker ps --format '{{.Names}}' | grep audit-scanner
-docker exec -d <container> sh -c 'sh /app/bin/scan-wrapper.sh >> /app/logs/scan.log 2>&1'
+docker exec -d -u node <container> sh -c 'sh /app/bin/scan-wrapper.sh >> /app/logs/scan.log 2>&1'
 ```
 
 **Wichtig: Wrapper + Log-Redirect benutzen, nicht `node dist/index.js scan`
