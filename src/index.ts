@@ -719,16 +719,18 @@ function priorityTest(): number {
   const gy = classifyPriority(fakeReport([onlyYoung]));
   check('npm zu jung → weder ⏳ noch Renovate-Zeile', gy.length === 0, JSON.stringify(gy.map((g) => g.text)));
   const fbPin = { ...rp('payload', false), source: 'pinning' as const, betaPin: true, current: '4.0.0-beta.11', pinTarget: '4.0.0-beta.13', newerTooYoung: { version: '4.0.0-beta.14', ageDays: 2, matureOn: '2026-12-13' } };
-  const gf = classifyPriority(fakeReport([{ ...fakeRepo('repo-f', []), pins: [fbPin] }]));
+  const gf = classifyPriority(fakeReport([{ ...fakeRepo('repo-f', []), pins: [fbPin], auditPr: { status: 'created' as const, prUrl: 'https://github.com/mayraost/repo-f/pull/3', branch: 'audit-updates' } }]));
   check('Soaking-Fallback: 🟢 Ziel + Hinweis neuere zu junge, keine ⏳-Zeile', gf.length === 1 && gf[0]?.bucket === 'nice' && /payload: 4\.0\.0-beta\.11 → 4\.0\.0-beta\.13 \(4\.0\.0-beta\.14 zu jung, reif ab 2026-12-13\)/.test((gf[0].details ?? []).join('\n')), JSON.stringify(gf));
   const tr = telegramBody(fakeReport([rr]), true, []);
   check('⚪ Telegram: Low-prio-Block nach 🟢, vor ⏳', /⚪ Low prio/.test(tr) && !/🔴/.test(tr), tr);
   const rc = { ...rp('img', false), manifestPath: 'docker-compose.local.yml' };
   const gx = classifyPriority(fakeReport([{ ...fakeRepo('repo-x', []), pins: [rp('a', false), rc] }]));
-  check('⚪ Nicht-npm-Renovate zählt nicht (nur Report, nicht im Kurzreport)', gx.some((g) => g.bucket === 'low' && /^Renovate: 1 Minor\/Patch$/.test(g.text)) && !gx.some((g) => /Compose|nur Report/.test(g.text)), JSON.stringify(gx.map((g) => g.text)));
+  check('⚪ Renovate ohne PR und ohne Blockade → keine Zeile (v1.9.9)', gx.length === 0, JSON.stringify(gx.map((g) => g.text)));
+  const gb = classifyPriority(fakeReport([{ ...fakeRepo('repo-b2', []), pins: [rp('a', false)], renovatePr: { status: 'skipped' as const, branch: 'renovate-audit-updates', note: 'package.json: Lockfile-Regen von package-lock.json fehlgeschlagen' } }]));
+  check('⚪ Renovate mit blockiertem Regen → Zeile "PR blockiert"', gb.some((g) => g.bucket === 'low' && /Renovate: 1 Minor\/Patch — PR blockiert/.test(g.text)), JSON.stringify(gb.map((g) => g.text)));
   const ro = { ...rp('dompurify', false), depType: 'overrides' };
   const go = classifyPriority(fakeReport([{ ...fakeRepo('repo-o', []), pins: [rp('a', false), ro] }]));
-  check('⚪ Renovate overrides/engines zählt nicht', go.some((g) => g.bucket === 'low' && /^Renovate: 1 Minor\/Patch$/.test(g.text)), JSON.stringify(go.map((g) => g.text)));
+  check('⚪ Renovate overrides/engines zählt nicht (keine Zeile)', go.length === 0, JSON.stringify(go.map((g) => g.text)));
   check('variantDrift: alpine → bookworm ist kein Drift', variantDriftTag('26.15.0-alpine3.25', ['26.15.0-alpine3.25', '26.15.0-bookworm', '26.15.0-bookworm-slim']) === null);
   check('variantDrift: slim → slim-trixie bleibt Drift', variantDriftTag('22.23.5-slim', ['22.23.5-slim', '22.23.5-bookworm-slim']) !== null);
 

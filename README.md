@@ -1,6 +1,6 @@
 # audit-scanner
 
-![Version](https://img.shields.io/badge/version-1.9.8-blue)
+![Version](https://img.shields.io/badge/version-1.9.9-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A524%20%2F%2026.15.0-brightgreen)
 ![Trivy](https://img.shields.io/badge/trivy-0.77.0-informational)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7.x%2Fstrict-blue)
@@ -716,6 +716,7 @@ Kompakte Release-Historie (git history; Version in package.json):
 | v1.9.6 | Soaking-Fallback: ist die NEUESTE Zielversion zu jung (`UPDATE_MIN_AGE_DAYS`), wird die neueste REIFE Zwischenversion (current < v < Ziel, gleicher Kanal, nicht deprecated) als PR-Ziel angeboten — npm floating/Beta (Peer-Gate läuft über den Fallback, Payload-Familie nur einheitlich), Renovate-Kandidaten (gleicher Major, fail-soft, fließen in `renovate-audit-updates`) und Image-Tags (digest-Pins weiter report-only). Report nennt „neuere Version zu jung, reif ab X“. Zu junge Packages UND Images (inkl. Alpine) erscheinen nicht mehr in Telegram/Kurzübersicht (Details bleiben in den Tabellen); ⏳ bleibt nur für „kein neuerer Tag/CVEs im Base-Image“ und „Release ohne Image“. |
 | v1.9.7 | Heap-Fix: `npmPackument` cachte das volle npm-Packument (Heap 804 MB, RSS-Peak ≈1150 MB im echten Lauf) → nur noch dist-tags/time/peerDependencies. Renovate-PR nur für `dependencies`/`devDependencies` (overrides/engines wie `dompurify`, `ws`, `node` fanden nie eine Sektion → „keine anwendbaren Updates“). |
 | v1.9.8 | ERESOLVE-Fix: Peer-Gate rechnet gleichzeitig gebumpte Geschwister mit ihrer Zielversion (Payload `payload`+`@payloadcms/*` gehen zusammen hoch statt `payload` hängen zu lassen); Lockfile-Regen versucht bei ERESOLVE einmal neu, nachdem die Lock-Knoten der geänderten Deps (+ Payload-Familie) entfernt wurden (`stripChangedFromLock`). Report neu sortiert: 🟢/⚪ je Repo ein Eintrag (PR-Zeile oben, darunter `↳` Familien wie `Payload ×9: beta.11 → beta.13`), kein „(nur Report)“-Rauschen mehr (Major/Overrides/Engines/zu jung nur in `report.md`-Tabellen), blockierte PRs („Lockfile-Regen fehlgeschlagen“) sichtbar. |
+| v1.9.9 | Kurzreport verspricht nichts ohne PR: Renovate-/Beta-Zeilen erscheinen nur, wenn ein PR existiert oder die Anlage am Lockfile-Regen scheiterte (vorher „scobio2026: Renovate: 1 Minor/Patch“ trotz `keine Updates`). |
 
 ## Tests & Sicherheit
 
