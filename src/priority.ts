@@ -219,6 +219,10 @@ export function classifyPriority(
         fam.set(key, g);
       }
     }
+    const ap0 = r.auditPr;
+    const hasPr = !!ap0?.prUrl && ['created', 'updated', 'exists'].includes(ap0.status);
+    const blockedAudit = ap0?.status === 'skipped' && /Lockfile-Regen/.test(ap0.note ?? '');
+    if (!hasPr && !blockedAudit) continue; // v1.9.9: ohne PR keine Versprechen im Kurzreport
     for (const [key, g] of fam) {
       const label = g.names.length > 1 ? `${key.split('|')[0]} ×${g.names.length}` : g.names[0]!;
       addDetail('nice', r.name, `${label}: ${g.from} → ${g.to}${g.ty ? ` (${g.ty})` : ''}`);
@@ -233,8 +237,12 @@ export function classifyPriority(
     const ready = rnv.filter((p) => isRenovatePrable(p) && !p.majorOrBreaking && p.eligibility !== 'too-young').length;
     if (ready === 0) continue;
     if (r.renovatePr?.prUrl && ['created', 'updated', 'exists'].includes(r.renovatePr.status)) continue; // PR-Zeile zeigt es schon
+    // v1.9.9: nur melden, wenn ein PR existiert (Zeile oben) oder die Anlage scheiterte.
+    // „keine (anwendbaren) Updates“ = der Scanner konnte nichts schreiben → keine Zeile
+    // (sonst verspricht Telegram eine Aktion, die es nicht gibt).
     const blocked = r.renovatePr?.status === 'skipped' && /Lockfile-Regen/.test(r.renovatePr.note ?? '');
-    add('low', r.name, `Renovate: ${ready} Minor/Patch${blocked ? ' — PR blockiert (Lockfile-Regen fehlgeschlagen)' : ''}`);
+    if (!blocked) continue;
+    add('low', r.name, `Renovate: ${ready} Minor/Patch — PR blockiert (Lockfile-Regen fehlgeschlagen)`);
   }
   return bundlePerRepo(out);
 }
