@@ -8,6 +8,13 @@
 # ein Merker-File ("alarm zugesagt") verhindert Doppelmeldungen, der trap
 # feuert nur, wenn kein rc-Pfad den Alarm schon abgeschickt hat.
 set -u
+# Nie als root laufen (Vorfall 12.12.2026): `docker exec` ohne `-u node` ist
+# root (Image ohne USER, crond braucht es). Der Report-Ordner gehörte dann
+# root → EACCES beim nächsten Cron-Lauf desselben Tages. busybox su ohne `-l`
+# behält die ENV (GH_TOKEN, TELEGRAM_*). Muss vor trap und Dateizugriffen stehen.
+if [ "$(id -u)" = "0" ]; then
+  exec su node -s /bin/sh "$0"
+fi
 LOG_DIR=/app/logs
 REPORTS_DIR=/app/reports
 MAX_LOG_BYTES=5000000
