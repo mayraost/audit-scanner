@@ -720,6 +720,7 @@ function trivyArgs(target: string, outPath: string): string[] {
     'vuln',
     '--severity',
     'HIGH,CRITICAL', // collectFindings() nutzt nur diese → Report (und JSON.parse) bleibt klein
+    '--include-dev-deps', // trivy lässt devDependencies sonst weg (npm/yarn) → Highs unsichtbar
     '--format',
     'json',
     '--skip-dirs',
