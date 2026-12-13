@@ -77,6 +77,44 @@ function groupByManifest(
   return out;
 }
 
+/**
+ * Flaches `overrides` gilt für jeden Konsumenten. Liegt ein transitives Paket in
+ * einem anderen Major als dem Patch im Lockfile, würde das Override diese
+ * Konsumenten brechen → nicht automatisch anwenden, nur melden.
+ * Ohne (npm-)Lockfile keine Aussage möglich → unverändert.
+ */
+export function filterUnsafeOverrides(
+  pkgJson: string,
+  lockContent: string | null,
+  findings: FixFinding[]
+): { safe: FixFinding[]; skipped: string[] } {
+  let lock: { packages?: Record<string, { version?: string }> } = {};
+  let pkg: Record<string, Record<string, unknown> | undefined> = {};
+  try {
+    lock = JSON.parse(lockContent ?? '{}');
+    pkg = JSON.parse(pkgJson);
+  } catch {
+    return { safe: findings, skipped: [] };
+  }
+  const skipped: string[] = [];
+  const safe = findings.filter((f) => {
+    if (!f.patched || SECTIONS.some((s) => f.pkg in (pkg[s] ?? {}))) return true;
+    const target = semver.coerce(f.patched);
+    const majors = new Set<number>();
+    for (const [key, node] of Object.entries(lock.packages ?? {})) {
+      if (!key.endsWith(`node_modules/${f.pkg}`)) continue;
+      const v = semver.coerce(node.version);
+      if (v) majors.add(v.major);
+    }
+    if (!target || [...majors].every((m) => m === target.major)) return true;
+    skipped.push(
+      `${f.pkg} → ${f.patched}: kein flaches Override (Majors ${[...majors].sort((a, b) => a - b).join(', ')} im Lockfile) — manuell fixen`
+    );
+    return false;
+  });
+  return { safe, skipped: [...new Set(skipped)] };
+}
+
 /** Commits für alle fixbaren Findings auf `branch` schreiben. */
 export async function applyCveFixes(
   repo: RepoInfo,
@@ -127,7 +165,11 @@ export async function applyCveFixes(
       notes.push(`${pkgPath} fehlt auf Branch — ${names} nicht automatisch fixbar`);
       continue;
     }
-    const { updatedPkg, bumped: b, overridesAdded: o } = applyBumps(pkg.text, group.eco, group.findings);
+    const npmLock =
+      group.eco === 'npm' ? await readFile(deps, repo.name, `${group.dir}package-lock.json`, branch) : null;
+    const guard = filterUnsafeOverrides(pkg.text, npmLock?.text ?? null, group.findings);
+    notes.push(...guard.skipped);
+    const { updatedPkg, bumped: b, overridesAdded: o } = applyBumps(pkg.text, group.eco, guard.safe);
     if (!updatedPkg) continue;
 
     // pnpm >= 12 liest pnpm.overrides aus package.json NICHT mehr → top-level
