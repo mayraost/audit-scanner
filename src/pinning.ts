@@ -39,7 +39,7 @@ import semver from 'semver';
 
 import { log } from './config.js';
 import { decodeB64 } from './github.js';
-import { regenContext } from './fix-pr.js';
+import { regenContext, splitAlias } from './fix-pr.js';
 import type { RepoInfo } from './inventory.js';
 import { channelCompatible, classifyPrerelease } from './prerelease.js';
 import { npmVersionPublishedAt } from './publish-dates.js';
@@ -1018,12 +1018,6 @@ export interface LockTarget {
   path: string;
   sha: string;
   content: string;
-  /**
-   * Weitere Manifeste im selben Regen-Topf (npm `workspaces`): der Regen läuft
-   * in einem tmp-Dir mit dem ROOT-`package.json`; damit npm die geänderten
-   * Nested-Manifeste einbezieht, werden sie zusätzlich hineingelegt.
-   */
-  pkgJsonOverrides?: Record<string, string>;
 }
 
 /**
@@ -1120,9 +1114,11 @@ export async function applyPins(
       if (!dep || dep[f.pkg] === undefined) continue;
       const target = f.pinTarget ?? f.latest;
       if (!target) continue;
-      if (dep[f.pkg] === target) continue; // zwischendrin exakt geworden
+      // `npm:`-Alias: nur die Version tauschen, das Präfix bleibt.
+      const { prefix, version } = splitAlias(dep[f.pkg]!);
+      if (version === target) continue; // zwischendrin exakt geworden
       // Nie zurückstufen (Branch vom Vortag oder CVE-Fix auf main ist neuer).
-      const have = semver.valid(dep[f.pkg]!);
+      const have = semver.valid(version);
       if (have && !f.peerConflict && semver.valid(target) && semver.lt(target, have)) continue;
       // Peer-Konflikt ohne Ausweichversion → dieser Kandidat bleibt draußen
       // (fail-closed; der Grund steht im PR-Body, nicht im Manifest-Commit).
@@ -1130,7 +1126,7 @@ export async function applyPins(
         skipped.push(`${manifestPath}: ${f.pkg} — ${peerConflictLabel(f.peerConflict)}`);
         continue;
       }
-      dep[f.pkg] = target;
+      dep[f.pkg] = `${prefix}${target}`;
       const peerSuffix = f.peerConflict
         ? `, Peer-Ausweichen: ${f.peerConflict.dep}@${f.peerConflict.depVersion} requires ${f.peerConflict.range} (latest wäre ${f.latest})`
         : '';
@@ -1144,8 +1140,8 @@ export async function applyPins(
             : ', Beta-Kanal (Range → exakt)'
         : '';
       fileBumped.push(
-        `${f.pkg}: ${f.current} → ${target} (${f.section}${
-          semver.major(semver.coerce(target) ?? '0.0.0') !== semver.major(semver.coerce(f.current) ?? '0.0.0')
+        `${f.pkg}: ${f.current} → ${prefix}${target} (${f.section}${
+          semver.major(semver.coerce(target) ?? '0.0.0') !== semver.major(semver.coerce(splitAlias(f.current).version) ?? '0.0.0')
             ? ', ⚠️ major jump'
             : ''
         }${peerSuffix}${betaSuffix}${soakSuffix})`
@@ -1173,11 +1169,18 @@ export async function applyPins(
     let regen;
     try {
       const lockDir = lockTarget.path.slice(0, lockTarget.path.lastIndexOf('/') + 1);
-      const context = await regenContext(deps, repo.name, lockDir, branch, lockTarget.eco);
-      regen = await deps.regenerate(lockTarget.eco, updatedPkg, lockTarget.content, {
-        ...context,
-        ...lockTarget.pkgJsonOverrides,
-      });
+      const context = await regenContext(deps, repo.name, lockDir, branch, lockTarget.eco, lockTarget.content);
+      // Workspace-Manifest: der Regen läuft mit dem Root-Manifest NEBEN dem
+      // Lockfile, das geänderte Manifest liegt an seinem relativen Pfad.
+      const relative = manifestPath.slice(lockDir.length);
+      let rootPkg = updatedPkg;
+      if (relative !== 'package.json') {
+        const root = await deps.contentsGet(repo.name, `${lockDir}package.json`, branch);
+        if (!root) throw new Error(`${lockDir}package.json fehlt`);
+        rootPkg = decodeB64(root.content);
+        context[relative] = updatedPkg;
+      }
+      regen = await deps.regenerate(lockTarget.eco, rootPkg, lockTarget.content, context);
     } catch (err) {
       regen = { changed: false, note: err instanceof Error ? err.message : String(err) };
     }

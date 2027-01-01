@@ -181,8 +181,6 @@ export async function applyCveFixes(
       workspace = { sha: file?.sha, text, updated: renderPnpmWorkspaceYaml(text, parseOverridesAdded(o)) };
     }
     const workspaceChanged = workspace !== null && workspace.updated !== workspace.text;
-    const context = await regenContext(deps, repo.name, group.dir, branch, group.eco);
-    if (workspace) context['pnpm-workspace.yaml'] = workspace.updated;
     // Nur schreiben, wenn sich inhaltlich etwas ändert (kein Format-Churn).
     const pkgChanged = JSON.stringify(JSON.parse(pkg.text)) !== JSON.stringify(JSON.parse(updatedPkg));
     if (!pkgChanged && !workspaceChanged) continue;
@@ -191,6 +189,8 @@ export async function applyCveFixes(
     const lock = lockfilePath(group.eco, null);
     const lockPath = lock ? `${group.dir}${lock}` : null;
     const lockFile = lockPath ? await readFile(deps, repo.name, lockPath, branch) : null;
+    const context = await regenContext(deps, repo.name, group.dir, branch, group.eco, lockFile?.text);
+    if (workspace) context['pnpm-workspace.yaml'] = workspace.updated;
     let lockContent: string | null = null;
     if (lockFile) {
       const regen = await deps.regenerate(group.eco, updatedPkg, lockFile.text, context);
@@ -263,9 +263,15 @@ export async function regenContext(
   repo: string,
   dir: string,
   branch: string,
-  eco: string
+  eco: string,
+  lockContent?: string
 ): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
+  // Ohne die Manifeste ALLER Workspaces streicht der Regen diese aus dem Lockfile.
+  for (const member of lockContent ? memberDirs(eco, lockContent) : []) {
+    const manifest = await deps.contentsGet(repo, `${dir}${member}/package.json`, branch);
+    if (manifest) files[`${member}/package.json`] = Buffer.from(manifest.content, 'base64').toString('utf8');
+  }
   const npmrc = await deps.contentsGet(repo, `${dir}.npmrc`, branch);
   const safe = npmrc ? safeNpmrc(Buffer.from(npmrc.content, 'base64').toString('utf8')) : '';
   if (safe) files['.npmrc'] = safe;
@@ -364,7 +370,8 @@ function applyBumps(
       // Downgrade-Guard: first_patched kann unterhalb der installierten Version
       // liegen (mehrgliedrige Advisory-Ranges) → kein Major-Rückwärts-Bump
       // (z. B. mermaid ^11.4.1 → ^10.9.3). Stattdessen Finding überspringen.
-      const oldCoerced = old ? semver.coerce(old) : null;
+      const { prefix, version: oldVersion } = splitAlias(old ?? '');
+      const oldCoerced = oldVersion ? semver.coerce(oldVersion) : null;
       const patchedCoerced = semver.coerce(patched);
       if (
         oldCoerced &&
@@ -379,10 +386,10 @@ function applyBumps(
       // package.json, Fix-Deps werden wie pins-PRs exakt geschrieben.
       const target = patched;
       // Branch trägt bereits eine neuere exakte Version (Vortag) → behalten.
-      const newer = old && semver.valid(old) && semver.valid(target) && semver.gte(old, target);
-      if (old !== target && !newer) {
-        dep[f.pkg] = target;
-        bumped.push(`${f.pkg}: ${old ?? '?'} → ${target}`);
+      const newer = semver.valid(oldVersion) && semver.valid(target) && semver.gte(oldVersion, target);
+      if (oldVersion !== target && !newer) {
+        dep[f.pkg] = `${prefix}${target}`;
+        bumped.push(`${f.pkg}: ${old ?? '?'} → ${prefix}${target}`);
       }
       continue;
     }
@@ -408,6 +415,110 @@ function applyBumps(
   return { updatedPkg: `${JSON.stringify(json, null, 2)}\n`, bumped, overridesAdded };
 }
 
+/**
+ * `npm:`-Alias zerlegen: `npm:typescript@7.0.2` → Präfix `npm:typescript@`,
+ * Version `7.0.2`. Ohne Alias ist das Präfix leer.
+ */
+export function splitAlias(spec: string): { prefix: string; version: string } {
+  const m = /^(npm:@?[^@]+)(?:@(.*))?$/.exec(spec);
+  return m ? { prefix: `${m[1]!}@`, version: m[2] ?? '' } : { prefix: '', version: spec };
+}
+
+type NpmLockEntry = { name?: string; version?: string; link?: boolean; extraneous?: boolean };
+type NpmLock = { name?: string; packages?: Record<string, NpmLockEntry> };
+
+/** Workspace-/`file:`-Verzeichnisse, die ein Lockfile abdeckt (ohne Root). */
+function localDirs(eco: string, lockContent: string): string[] {
+  if (eco === 'npm') {
+    const lock = JSON.parse(lockContent) as NpmLock;
+    return Object.entries(lock.packages ?? {})
+      .filter(([key, node]) => key !== '' && !/(^|\/)node_modules\//.test(key) && !node.extraneous)
+      .map(([key]) => key);
+  }
+  const dirs: string[] = [];
+  let inImporters = false;
+  for (const line of lockContent.split(/\r?\n/)) {
+    if (/^\S/.test(line)) inImporters = line === 'importers:';
+    else if (inImporters) {
+      const m = /^ {2}(['"]?)([^ '"].*?)\1:(\s*\{\})?\s*$/.exec(line);
+      if (m && m[2] !== '.') dirs.push(m[2]!);
+    }
+  }
+  return dirs;
+}
+
+/** Unlesbares Lockfile → leer; den Regen selbst bricht dann npm bzw. der Guard ab. */
+function memberDirs(eco: string, lockContent: string): string[] {
+  try {
+    return localDirs(eco, lockContent).filter(insideRepo);
+  } catch {
+    return [];
+  }
+}
+
+const insideRepo = (dir: string): boolean => !path.posix.isAbsolute(dir) && !dir.split('/').includes('..');
+
+/**
+ * Schutz vor kaputten Lockfiles: ein Regen darf weder den Root-Namen ändern
+ * noch Workspaces/Links verlieren, und jede direkte Dependency aller Manifeste
+ * muss auflösbar bleiben. `manifests` = Verzeichnis ('' = Root) → package.json.
+ * Rückgabe: Beschreibung des Schadens oder null.
+ */
+export function lockfileDamage(
+  eco: string,
+  before: string,
+  after: string,
+  manifests: Record<string, string>
+): string | null {
+  try {
+    const kept = new Set(localDirs(eco, after));
+    const lost = localDirs(eco, before).filter((d) => !kept.has(d));
+    if (lost.length > 0) return `Workspaces fehlen: ${lost.join(', ')}`;
+    if (eco !== 'npm') return null;
+
+    const old = JSON.parse(before) as NpmLock;
+    const next = JSON.parse(after) as NpmLock;
+    const oldName = old.packages?.['']?.name ?? old.name;
+    const newName = next.packages?.['']?.name ?? next.name;
+    if (oldName && oldName !== newName) return `Root-Name ${oldName} → ${newName ?? '?'}`;
+    if (old.packages && !next.packages) return 'packages-Block fehlt';
+    const packages = next.packages ?? {};
+
+    const links = Object.entries(old.packages ?? {})
+      .filter(([key, node]) => node.link && !packages[key]?.link)
+      .map(([key]) => key);
+    if (links.length > 0) return `Links fehlen: ${links.join(', ')}`;
+
+    const unresolved: string[] = [];
+    for (const [dir, content] of Object.entries(manifests)) {
+      const manifest = JSON.parse(content) as Record<string, Record<string, string> | undefined>;
+      for (const name of Object.keys({ ...manifest.dependencies, ...manifest.devDependencies })) {
+        const parts = dir ? dir.split('/') : [];
+        let found = false;
+        for (let i = parts.length; i >= 0 && !found; i--) {
+          found = [...parts.slice(0, i), 'node_modules', name].join('/') in packages;
+        }
+        if (!found) unresolved.push(dir ? `${dir}: ${name}` : name);
+      }
+    }
+    return unresolved.length > 0 ? `Dependencies fehlen: ${unresolved.slice(0, 5).join(', ')}` : null;
+  } catch (err) {
+    return `Lockfile nicht lesbar (${err instanceof Error ? err.message : String(err)})`;
+  }
+}
+
+/** Die `npm error`-/`ERR_PNPM`-Zeilen statt der Warnungen davor. */
+export function summarizeRegenError(err: unknown): string {
+  const e = err as { message?: string; stderr?: string; stdout?: string };
+  const message = e?.message ?? String(err);
+  const errors = `${e?.stdout ?? ''}\n${e?.stderr ?? message}`
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /^npm (error|ERR!)\s+\S|ERR_PNPM/.test(l) && !/complete log|debug-\d+\.log/.test(l))
+    .slice(0, 8);
+  return errors.length > 0 ? errors.join(' | ').slice(0, 500) : message.slice(0, 150);
+}
+
 interface RegenResult {
   changed: boolean;
   content?: string;
@@ -422,35 +533,38 @@ interface RegenResult {
  * Mitglied geändert ist) entfernen, npm löst sie dann gemeinsam neu auf. Rest des Locks bleibt.
  * null = nichts zu entfernen / kein `packages`-Lock (v1).
  */
-export function stripChangedFromLock(lockContent: string, pkgJson: string): string | null {
+export function stripChangedFromLock(
+  lockContent: string,
+  pkgJson: string,
+  members: Record<string, string> = {}
+): string | null {
   let lock: { packages?: Record<string, { version?: string }> };
-  let pkg: Record<string, Record<string, string> | undefined>;
+  let manifests: Array<[string, Record<string, Record<string, string> | undefined>]>;
   try {
     lock = JSON.parse(lockContent);
-    pkg = JSON.parse(pkgJson);
+    manifests = [['', pkgJson] as const, ...Object.entries(members)].map(([dir, text]) => [dir, JSON.parse(text)]);
   } catch {
     return null;
   }
   if (!lock.packages) return null;
   const isFamily = (n: string): boolean => n === 'payload' || n.startsWith('@payloadcms/');
-  const direct: Record<string, string> = {};
-  for (const sec of ['dependencies', 'devDependencies', 'optionalDependencies']) {
-    Object.assign(direct, pkg[sec] ?? {});
+  const changed: string[] = [];
+  for (const [dir, pkg] of manifests) {
+    const direct = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.optionalDependencies };
+    for (const [n, spec] of Object.entries(direct)) {
+      const own = dir ? lock.packages[`${dir}/node_modules/${n}`]?.version : undefined;
+      const have = own ?? lock.packages[`node_modules/${n}`]?.version;
+      if (have !== undefined && /^\d+\.\d+\.\d+/.test(spec) && have !== spec) changed.push(n);
+    }
   }
-  const changed = Object.entries(direct)
-    .filter(([n, spec]) => {
-      const have = lock.packages?.[`node_modules/${n}`]?.version;
-      return have !== undefined && /^\d+\.\d+\.\d+/.test(spec) && have !== spec;
-    })
-    .map(([n]) => n);
   if (changed.length === 0) return null;
   const familyChanged = changed.some(isFamily);
   const drop = new Set(changed);
   let removed = 0;
   for (const key of Object.keys(lock.packages)) {
-    const m = /^node_modules\/((?:@[^/]+\/)?[^/]+)$/.exec(key);
-    if (!m) continue;
-    if (drop.has(m[1]!) || (familyChanged && isFamily(m[1]!))) {
+    const m = /^(?:(.+?)\/)?node_modules\/((?:@[^/]+\/)?[^/]+)$/.exec(key);
+    if (!m || (m[1] !== undefined && !(m[1] in members))) continue;
+    if (drop.has(m[2]!) || (familyChanged && isFamily(m[2]!))) {
       delete lock.packages[key];
       removed++;
     }
@@ -468,10 +582,22 @@ export async function regenerateLockfile(
   const lockPath = lockfilePath(eco, null);
   if (!lockPath) return { changed: false, note: 'kein bekanntes Lockfile' };
 
-  const dir = mkdtempSync(path.join(os.tmpdir(), `cve-fix-${eco}-`));
+  // Ohne `name` im Root-Manifest benennt npm das Lockfile nach dem Verzeichnis.
+  let lockName: unknown;
+  try {
+    lockName = eco === 'npm' ? (JSON.parse(lockContent) as NpmLock).name : undefined;
+  } catch {
+    lockName = undefined;
+  }
+  const tmp = mkdtempSync(path.join(os.tmpdir(), `cve-fix-${eco}-`));
+  const dir = typeof lockName === 'string' && /^[\w-][\w.-]*$/.test(lockName) ? path.join(tmp, lockName) : tmp;
+  mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, 'package.json'), pkgJson);
   writeFileSync(path.join(dir, lockPath), lockContent);
+  // Verzeichnis → Workspace-Manifest (für ERESOLVE-Retry und Schadens-Guard).
+  const members: Record<string, string> = {};
   for (const [name, content] of Object.entries(extraFiles ?? {})) {
+    if (name.endsWith('/package.json')) members[path.posix.dirname(name)] = content;
     mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
     writeFileSync(path.join(dir, name), content);
   }
@@ -490,7 +616,7 @@ export async function regenerateLockfile(
         await runNpm();
       } catch (first) {
         const text = `${first instanceof Error ? first.message : ''}${(first as { stderr?: string }).stderr ?? ''}`;
-        const stripped = /ERESOLVE/.test(text) ? stripChangedFromLock(lockContent, pkgJson) : null;
+        const stripped = /ERESOLVE/.test(text) ? stripChangedFromLock(lockContent, pkgJson, members) : null;
         if (!stripped) throw first;
         writeFileSync(path.join(dir, lockPath), stripped);
         await runNpm();
@@ -509,13 +635,16 @@ export async function regenerateLockfile(
       };
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
     return {
       changed: false,
-      note: `Lockfile-Regen fehlgeschlagen (${msg.slice(0, 150)}) — manuell regenerieren`,
+      note: `Lockfile-Regen fehlgeschlagen (${summarizeRegenError(err)}) — manuell regenerieren`,
     };
   }
   const out = readFileSync(path.join(dir, lockPath), 'utf8');
+  const damage = lockfileDamage(eco, lockContent, out, { '': pkgJson, ...members });
+  if (damage) {
+    return { changed: false, note: `Lockfile-Regen verworfen, Ergebnis beschädigt (${damage}) — manuell regenerieren` };
+  }
   return { changed: out !== lockContent, content: out };
 }
 
