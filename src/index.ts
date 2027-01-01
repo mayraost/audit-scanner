@@ -57,6 +57,7 @@ import {
 } from './state.js';
 import { sendTelegramReport } from './telegram.js';
 import { pinningTest } from './pinning-test.js';
+import { lockfileTest } from './lockfile-test.js';
 import { overrideGuardTest } from './override-guard-test.js';
 import { alpineOf, newestAlpineVariant } from './image-scan.js';
 import { PRIORITY_TELEGRAM_MAX_LINES, classifyPriority, priorityMarkdownLines, priorityTelegramLines } from './priority.js';
@@ -129,6 +130,8 @@ COMMANDS
                 (Docker Hub/MCR/Quay). Kein Netz, kein PR, kein Telegram.
   override-guard-test  Kein flaches overrides, wenn ein transitives Paket in
                 mehreren Majors im Lockfile liegt (v1.9.11) — offline.
+  lockfile-test Workspace-Lockfile-Regen (echtes npm, offline), Schadens-Guard,
+                npm-Aliase, Fehlernotiz
   renovate-test Renovate-Analyse (v1.7.0) OFFLINE: eingebettetes JSONL-Fixture
                 in echter Log-Form (msg = "packageFiles with updates", Daten
                 unter config). Prüft Parser (höchste newVersion je dep,
@@ -283,6 +286,11 @@ async function main(): Promise<void> {
       // Pins-PR-Qualität (v1.7.2): Fake-Registry/GitHub/Regen injiziert,
       // kein Netzwerk, kein PR, kein Telegram.
       process.exitCode = await pinningTest();
+      return;
+    }
+    case 'lockfile-test': {
+      // Workspace-Lockfile-Regen + npm-Aliase, netzfrei.
+      process.exitCode = await lockfileTest();
       return;
     }
     case 'override-guard-test': {

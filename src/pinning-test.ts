@@ -116,13 +116,17 @@ export function fakeDeps(
       rec.puts.push({ path: filePath, message, content });
       files[filePath] = content;
     },
-    regenerate: async (_eco, pkgJson, lockContent) => {
-      const pkg = JSON.parse(pkgJson) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
-      const names = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.devDependencies ?? {})];
+    regenerate: async (_eco, pkgJson, lockContent, extra) => {
+      // Root-Manifest + Workspace-Manifeste (liegen seit dem Workspace-Fix in `extra`).
+      const manifests = [pkgJson, ...Object.entries(extra ?? {}).filter(([k]) => k.endsWith('package.json')).map(([, v]) => v)];
+      const names = manifests.flatMap((text) => {
+        const pkg = JSON.parse(text) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
+        return [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.devDependencies ?? {})];
+      });
       if (f.regenFailsFor?.some((p) => names.includes(p))) {
         return { changed: false, note: `simulierter ERESOLVE für ${f.regenFailsFor.join(', ')}` };
       }
-      const r = f.regen ? f.regen(lockContent, pkgJson) : { content: lockContent };
+      const r = f.regen ? f.regen(lockContent, manifests.join('')) : { content: lockContent };
       return r.content === null
         ? { changed: false, note: r.note ?? 'simulierter Regen-Fehler' }
         : { changed: r.content !== lockContent, content: r.content };
