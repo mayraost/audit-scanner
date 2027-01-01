@@ -19,6 +19,7 @@ import semver from 'semver';
 import { log } from './config.js';
 import { generatePrBodyCveSections } from './llm.js';
 import type { RepoInfo } from './inventory.js';
+import { raisedValue, regenVerified, splitAlias, type Claim } from './overrides.js';
 import { readFile, type ApplyResult, type FileDeps } from './update-branch.js';
 
 export interface FixFinding {
@@ -169,69 +170,111 @@ export async function applyCveFixes(
       group.eco === 'npm' ? await readFile(deps, repo.name, `${group.dir}package-lock.json`, branch) : null;
     const guard = filterUnsafeOverrides(pkg.text, npmLock?.text ?? null, group.findings);
     notes.push(...guard.skipped);
-    const { updatedPkg, bumped: b, overridesAdded: o } = applyBumps(pkg.text, group.eco, guard.safe);
-    if (!updatedPkg) continue;
 
-    // pnpm >= 12 liest pnpm.overrides aus package.json NICHT mehr → top-level
-    // Block in pnpm-workspace.yaml (Root).
-    let workspace: { sha?: string; text: string; updated: string } | null = null;
-    if (group.eco === 'pnpm' && o.length > 0) {
-      const file = await readFile(deps, repo.name, 'pnpm-workspace.yaml', branch);
-      const text = file?.text ?? '';
-      workspace = { sha: file?.sha, text, updated: renderPnpmWorkspaceYaml(text, parseOverridesAdded(o)) };
-    }
-    const workspaceChanged = workspace !== null && workspace.updated !== workspace.text;
-    // Nur schreiben, wenn sich inhaltlich etwas ändert (kein Format-Churn).
-    const pkgChanged = JSON.stringify(JSON.parse(pkg.text)) !== JSON.stringify(JSON.parse(updatedPkg));
-    if (!pkgChanged && !workspaceChanged) continue;
+    // Wird ein Bump nicht wirklich installiert, fällt er raus und der Rest läuft neu.
+    let active = guard.safe;
+    while (active.length > 0) {
+      const applied = applyBumps(pkg.text, group.eco, active);
+      notes.push(...applied.blocked.filter((n) => !notes.includes(n)));
+      const { updatedPkg, bumped: b, overridesAdded: o } = applied;
+      if (!updatedPkg) break;
 
-    // Lockfile VOR dem Schreiben regenerieren (alles-oder-nichts).
-    const lock = lockfilePath(group.eco, null);
-    const lockPath = lock ? `${group.dir}${lock}` : null;
-    const lockFile = lockPath ? await readFile(deps, repo.name, lockPath, branch) : null;
-    const context = await regenContext(deps, repo.name, group.dir, branch, group.eco, lockFile?.text);
-    if (workspace) context['pnpm-workspace.yaml'] = workspace.updated;
-    let lockContent: string | null = null;
-    if (lockFile) {
-      const regen = await deps.regenerate(group.eco, updatedPkg, lockFile.text, context);
-      if (regen.changed && regen.content !== undefined) {
-        lockContent = regen.content;
-      } else if (regen.note && regen.content === undefined) {
-        // yarn hat keinen Auto-Regen → Manifest trotzdem, mit Hinweis.
-        if (group.eco !== 'yarn') {
-          notes.push(`${pkgPath}: ${regen.note} — ${names} nicht angewandt`);
+      // pnpm >= 12 liest pnpm.overrides aus package.json NICHT mehr → top-level
+      // Block in pnpm-workspace.yaml (Root).
+      let workspace: { sha?: string; text: string; updated: string } | null = null;
+      if (group.eco === 'pnpm' && o.length > 0) {
+        const file = await readFile(deps, repo.name, 'pnpm-workspace.yaml', branch);
+        const text = file?.text ?? '';
+        workspace = { sha: file?.sha, text, updated: renderPnpmWorkspaceYaml(text, parseOverridesAdded(o)) };
+      }
+
+      // Lockfile VOR dem Schreiben regenerieren (alles-oder-nichts).
+      const lock = lockfilePath(group.eco, null);
+      const lockPath = lock ? `${group.dir}${lock}` : null;
+      const lockFile = lockPath ? await readFile(deps, repo.name, lockPath, branch) : null;
+      const context = await regenContext(deps, repo.name, group.dir, branch, group.eco, lockFile?.text);
+      if (workspace) context['pnpm-workspace.yaml'] = workspace.updated;
+      // Nur schreiben, wenn sich inhaltlich etwas ändert (kein Format-Churn).
+      const differs = (next: string): boolean => JSON.stringify(JSON.parse(pkg.text)) !== JSON.stringify(JSON.parse(next));
+      if (!differs(updatedPkg) && !(workspace && workspace.updated !== workspace.text)) break;
+
+      let lockContent: string | null = null;
+      let nextPkg = updatedPkg;
+      let raised: string[] = [];
+      if (lockFile) {
+        const claims: Claim[] = active.flatMap((f) => {
+          const direct = b.some((line) => line.startsWith(`${f.pkg}: `));
+          if (!direct && !o.some((line) => line.startsWith(`${f.pkg} → `))) return [];
+          const claim: Claim = { pkg: f.pkg, dir: '', version: f.patched!, vulnerable: f.version };
+          return direct ? [claim, { pkg: f.pkg, dir: '', version: f.patched!, atLeast: true }] : [claim];
+        });
+        const result = await regenVerified({
+          eco: group.eco,
+          regenerate: deps.regenerate,
+          rootPkg: updatedPkg,
+          lock: lockFile.text,
+          context,
+          claims,
+        });
+        if (result.unmet.length > 0) {
+          for (const u of result.unmet) {
+            const note = `${pkgPath}: ${u.pkg} nicht gefixt — ${u.reason}`;
+            if (!notes.includes(note)) notes.push(note);
+          }
+          active = active.filter((f) => !result.unmet.some((u) => u.pkg === f.pkg));
           continue;
         }
-        lockNote = regen.note;
+        const { regen } = result;
+        if (regen.changed && regen.content !== undefined) {
+          lockContent = regen.content;
+        } else if (regen.note && regen.content === undefined) {
+          // yarn hat keinen Auto-Regen → Manifest trotzdem, mit Hinweis.
+          if (group.eco !== 'yarn') {
+            notes.push(`${pkgPath}: ${regen.note} — ${names} nicht angewandt`);
+            break;
+          }
+          lockNote = regen.note;
+        }
+        nextPkg = result.rootPkg;
+        raised = result.raised;
+        if (result.workspaceYaml !== null) {
+          if (workspace) workspace.updated = result.workspaceYaml;
+          else if (result.workspaceYaml !== context['pnpm-workspace.yaml']) {
+            const file = await readFile(deps, repo.name, 'pnpm-workspace.yaml', branch);
+            workspace = { sha: file?.sha, text: file?.text ?? '', updated: result.workspaceYaml };
+          }
+        }
       }
-    }
+      if (raised.length > 0) notes.push(`Override mitgezogen — ${raised.join(', ')}`);
 
-    if (lockContent !== null) {
-      await deps.contentsPut(repo.name, lockPath!, branch, lockFile!.sha, lockContent, `chore(cve-audit): regen ${lockPath}`);
+      if (lockContent !== null) {
+        await deps.contentsPut(repo.name, lockPath!, branch, lockFile!.sha, lockContent, `chore(cve-audit): regen ${lockPath}`);
+      }
+      if (workspace && workspace.updated !== workspace.text) {
+        await deps.contentsPut(
+          repo.name,
+          'pnpm-workspace.yaml',
+          branch,
+          workspace.sha,
+          workspace.updated,
+          'chore(cve-audit): pnpm overrides in pnpm-workspace.yaml'
+        );
+        overridesAdded.push(...o);
+      }
+      if (differs(nextPkg)) {
+        await deps.contentsPut(
+          repo.name,
+          pkgPath,
+          branch,
+          pkg.sha,
+          nextPkg,
+          `chore(cve-audit): bump vulnerable dependencies in ${pkgPath}`
+        );
+        if (group.eco !== 'pnpm') overridesAdded.push(...o);
+      }
+      bumped.push(...b);
+      break;
     }
-    if (workspaceChanged) {
-      await deps.contentsPut(
-        repo.name,
-        'pnpm-workspace.yaml',
-        branch,
-        workspace!.sha,
-        workspace!.updated,
-        'chore(cve-audit): pnpm overrides in pnpm-workspace.yaml'
-      );
-      overridesAdded.push(...o);
-    }
-    if (pkgChanged) {
-      await deps.contentsPut(
-        repo.name,
-        pkgPath,
-        branch,
-        pkg.sha,
-        updatedPkg,
-        `chore(cve-audit): bump vulnerable dependencies in ${pkgPath}`
-      );
-      if (group.eco !== 'pnpm') overridesAdded.push(...o);
-    }
-    bumped.push(...b);
   }
 
   const changes = [...bumped, ...overridesAdded];
@@ -300,32 +343,22 @@ function parseOverridesAdded(entries: string[]): Record<string, string> {
   return map;
 }
 
-/** pnpm-workspace.yaml-Text mit gemergtem flachem overrides-Block neu rendern. */
+/** Flache Overrides in pnpm-workspace.yaml ergänzen/anheben; alles andere bleibt. */
 function renderPnpmWorkspaceYaml(text: string, ov: Record<string, string>): string {
-  // Existierende (flache) overrides-Einträge erfassen: Block `overrides:` bis zur
-  // nächsten top-level Zeile (kein Leading-Space) oder Dateiende.
-  const blockRe = /^overrides:\n((?:[ \t][^\n]*\n|[ \t]*\n)*)/m;
-  const m = blockRe.exec(text);
-  const existing: Record<string, string> = {};
-  if (m) {
-    for (const line of m[1]!.split('\n')) {
-      const e = /^[ \t]+("?)([^":\s]+)\1:[ \t]*("?)([^":\n]+)\3[ \t]*$/.exec(line);
-      if (e) existing[e[2]!] = e[4]!;
+  let out = text;
+  for (const [pkg, target] of Object.entries(ov)) {
+    const entry = new RegExp(`^([ \\t]+(["']?)${pkg.replace(/[.]/g, '\\.')}\\2:[ \\t]*(["']?))([^"'#\\n]+?)(\\3[ \\t]*(?:#.*)?)$`, 'm');
+    const hit = /^overrides:/m.test(out) ? entry.exec(out) : null;
+    if (hit) {
+      const next = raisedValue(pkg, hit[4]!, target);
+      if (next) out = out.replace(entry, (_m, head: string, _q1, _q2, _old, tail: string) => `${head}${next}${tail}`);
+    } else if (/^overrides:[ \t]*$/m.test(out)) {
+      out = out.replace(/^overrides:[ \t]*$/m, (head) => `${head}\n  "${pkg}": "${target}"`);
+    } else {
+      out = `${out.replace(/\n*$/, '\n\n')}overrides:\n  "${pkg}": "${target}"\n`;
     }
   }
-  const merged = { ...existing, ...ov };
-
-  const block =
-    'overrides:\n' +
-    Object.keys(merged)
-      .sort()
-      .map((k) => `  "${k}": "${merged[k]}"\n`)
-      .join('');
-
-  if (m) {
-    return text.slice(0, m.index) + block + text.slice(m.index + m[0]!.length);
-  }
-  return text.replace(/\n*$/, '\n\n') + block;
+  return out;
 }
 
 function lockfilePath(eco: string, fallback: string | null): string | null {
@@ -343,13 +376,14 @@ function applyBumps(
   pkgJson: string,
   eco: FixFinding['manifestEco'],
   findings: FixFinding[]
-): { updatedPkg: string | null; bumped: string[]; overridesAdded: string[] } {
+): { updatedPkg: string | null; bumped: string[]; overridesAdded: string[]; blocked: string[] } {
   let json: Record<string, unknown>;
   try {
     json = JSON.parse(pkgJson) as Record<string, unknown>;
   } catch {
-    return { updatedPkg: null, bumped: [], overridesAdded: [] };
+    return { updatedPkg: null, bumped: [], overridesAdded: [], blocked: [] };
   }
+  const blocked: string[] = [];
   const bumped: string[] = [];
   const overridesAdded: string[] = [];
 
@@ -395,11 +429,18 @@ function applyBumps(
     }
     // Transitive: overrides statt fake Bump in dependencies
     if (eco === 'npm' || eco === 'yarn') {
-      const ov = (json.overrides ??= {}) as Record<string, string>;
-      const target = patched;
-      if (ov[f.pkg] !== target) {
-        ov[f.pkg] = target;
+      const ov = (json.overrides ??= {}) as Record<string, unknown>;
+      // Objekt-Form: nur der Eintrag für das Paket selbst (`.`), Rest bleibt.
+      const nested = typeof ov[f.pkg] === 'object' ? (ov[f.pkg] as Record<string, unknown>) : null;
+      const holder = nested ?? ov;
+      const key = nested ? '.' : f.pkg;
+      const old = holder[key] as string | undefined;
+      const target = old === undefined ? patched : raisedValue(f.pkg, old, patched);
+      if (target) {
+        holder[key] = target;
         overridesAdded.push(`${f.pkg} → ${target}`);
+      } else if (old !== patched) {
+        blocked.push(`${f.pkg} nicht gefixt — vorhandener Override ${old} lässt sich nicht auf ${patched} anheben`);
       }
     } else if (eco === 'pnpm') {
       // pnpm >= 12: pnpm.overrides in package.json wird NICHT mehr gelesen →
@@ -410,18 +451,9 @@ function applyBumps(
   }
 
   if (bumped.length === 0 && overridesAdded.length === 0) {
-    return { updatedPkg: null, bumped, overridesAdded };
+    return { updatedPkg: null, bumped, overridesAdded, blocked };
   }
-  return { updatedPkg: `${JSON.stringify(json, null, 2)}\n`, bumped, overridesAdded };
-}
-
-/**
- * `npm:`-Alias zerlegen: `npm:typescript@7.0.2` → Präfix `npm:typescript@`,
- * Version `7.0.2`. Ohne Alias ist das Präfix leer.
- */
-export function splitAlias(spec: string): { prefix: string; version: string } {
-  const m = /^(npm:@?[^@]+)(?:@(.*))?$/.exec(spec);
-  return m ? { prefix: `${m[1]!}@`, version: m[2] ?? '' } : { prefix: '', version: spec };
+  return { updatedPkg: `${JSON.stringify(json, null, 2)}\n`, bumped, overridesAdded, blocked };
 }
 
 type NpmLockEntry = { name?: string; version?: string; link?: boolean; extraneous?: boolean };

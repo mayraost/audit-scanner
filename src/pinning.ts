@@ -39,9 +39,10 @@ import semver from 'semver';
 
 import { log } from './config.js';
 import { decodeB64 } from './github.js';
-import { regenContext, splitAlias } from './fix-pr.js';
+import { regenContext } from './fix-pr.js';
 import type { RepoInfo } from './inventory.js';
 import { channelCompatible, classifyPrerelease } from './prerelease.js';
+import { regenVerified, splitAlias, type Claim, type VerifiedRegen } from './overrides.js';
 import { npmVersionPublishedAt } from './publish-dates.js';
 import type { RenovateCandidate } from './renovate.js';
 import { collectRenovateCandidates, renovateEnabled } from './renovate.js';
@@ -1108,7 +1109,7 @@ export async function applyPins(
       notes.push(`${manifestPath}: unparsable — ${manifestFindings.map((f) => f.pkg).join(', ')} übersprungen`);
       continue;
     }
-    const fileBumped: string[] = [];
+    const planned: Array<{ f: PinFinding; value: string; target: string; line: string }> = [];
     for (const f of manifestFindings) {
       const dep = json[f.section] as Record<string, string> | undefined;
       if (!dep || dep[f.pkg] === undefined) continue;
@@ -1126,7 +1127,6 @@ export async function applyPins(
         skipped.push(`${manifestPath}: ${f.pkg} — ${peerConflictLabel(f.peerConflict)}`);
         continue;
       }
-      dep[f.pkg] = `${prefix}${target}`;
       const peerSuffix = f.peerConflict
         ? `, Peer-Ausweichen: ${f.peerConflict.dep}@${f.peerConflict.depVersion} requires ${f.peerConflict.range} (latest wäre ${f.latest})`
         : '';
@@ -1139,16 +1139,15 @@ export async function applyPins(
             ? ', Beta-Kanal (beta → beta)'
             : ', Beta-Kanal (Range → exakt)'
         : '';
-      fileBumped.push(
-        `${f.pkg}: ${f.current} → ${prefix}${target} (${f.section}${
+      const line = `${f.pkg}: ${f.current} → ${prefix}${target} (${f.section}${
           semver.major(semver.coerce(target) ?? '0.0.0') !== semver.major(semver.coerce(splitAlias(f.current).version) ?? '0.0.0')
             ? ', ⚠️ major jump'
             : ''
-        }${peerSuffix}${betaSuffix}${soakSuffix})`
-      );
+        }${peerSuffix}${betaSuffix}${soakSuffix})`;
+      planned.push({ f, value: `${prefix}${target}`, target, line });
     }
-    if (fileBumped.length === 0) continue;
-    const updatedPkg = `${JSON.stringify(json, null, 2)}\n`;
+    if (planned.length === 0) continue;
+    const fileBumped = planned.map((p) => p.line);
 
     // Lockfile-Regeneration (v1.7.0): das Manifest kann im Repo-Root liegen
     // ODER in einem Unterverzeichnis (Monorepo). Zuständig ist das Lockfile,
@@ -1166,32 +1165,71 @@ export async function applyPins(
     // Schreibzugriff. Schlägt er fehl, wird weder Manifest noch Lockfile
     // geschrieben — vorher landete das Manifest trotzdem im PR und der
     // Body behauptete fälschlich "Lockfiles were regenerated".
-    let regen;
-    try {
-      const lockDir = lockTarget.path.slice(0, lockTarget.path.lastIndexOf('/') + 1);
-      const context = await regenContext(deps, repo.name, lockDir, branch, lockTarget.eco, lockTarget.content);
-      // Workspace-Manifest: der Regen läuft mit dem Root-Manifest NEBEN dem
-      // Lockfile, das geänderte Manifest liegt an seinem relativen Pfad.
-      const relative = manifestPath.slice(lockDir.length);
-      let rootPkg = updatedPkg;
-      if (relative !== 'package.json') {
-        const root = await deps.contentsGet(repo.name, `${lockDir}package.json`, branch);
-        if (!root) throw new Error(`${lockDir}package.json fehlt`);
-        rootPkg = decodeB64(root.content);
-        context[relative] = updatedPkg;
+    const lockDir = lockTarget.path.slice(0, lockTarget.path.lastIndexOf('/') + 1);
+    const relative = manifestPath.slice(lockDir.length);
+    const memberDir = relative.slice(0, Math.max(0, relative.lastIndexOf('/')));
+    // Ein Bump, den das Lockfile nicht installiert, fällt raus; der Rest läuft neu.
+    let active = planned;
+    let updatedPkg = '';
+    let rootSha = pkgFile.sha;
+    let result: VerifiedRegen | null = null;
+    let failure = '';
+    let oldYaml: string | null = null;
+    while (active.length > 0) {
+      const next = structuredClone(json);
+      for (const p of active) (next[p.f.section] as Record<string, string>)[p.f.pkg] = p.value;
+      updatedPkg = `${JSON.stringify(next, null, 2)}\n`;
+      try {
+        const context = await regenContext(deps, repo.name, lockDir, branch, lockTarget.eco, lockTarget.content);
+        // Workspace-Manifest: der Regen läuft mit dem Root-Manifest NEBEN dem
+        // Lockfile, das geänderte Manifest liegt an seinem relativen Pfad.
+        let rootPkg = updatedPkg;
+        if (relative !== 'package.json') {
+          const root = await deps.contentsGet(repo.name, `${lockDir}package.json`, branch);
+          if (!root) throw new Error(`${lockDir}package.json fehlt`);
+          rootPkg = decodeB64(root.content);
+          rootSha = root.sha;
+          context[relative] = updatedPkg;
+        }
+        oldYaml = context['pnpm-workspace.yaml'] ?? null;
+        const claims: Claim[] = active
+          .filter((p) => semver.valid(p.target))
+          .map((p) => ({ pkg: p.f.pkg, dir: memberDir, version: p.target }));
+        result = await regenVerified({
+          eco: lockTarget.eco,
+          regenerate: deps.regenerate,
+          rootPkg,
+          lock: lockTarget.content,
+          context,
+          claims,
+        });
+      } catch (err) {
+        result = null;
+        failure = err instanceof Error ? err.message : String(err);
+        break;
       }
-      regen = await deps.regenerate(lockTarget.eco, rootPkg, lockTarget.content, context);
-    } catch (err) {
-      regen = { changed: false, note: err instanceof Error ? err.message : String(err) };
+      const { unmet } = result;
+      if (unmet.length === 0) break;
+      for (const p of active) {
+        const hit = unmet.find((u) => u.pkg === p.f.pkg);
+        if (hit) skipped.push(`${manifestPath}: ${p.line} — ${hit.reason}`);
+      }
+      active = active.filter((p) => !unmet.some((u) => u.pkg === p.f.pkg));
+      result = null;
     }
-    if (!regen.changed || regen.content === undefined) {
-      skipped.push(...fileBumped.map((b) => `${manifestPath}: ${b} — Lockfile-Regen ${lockTarget.path} fehlgeschlagen`));
+    if (active.length === 0) continue;
+    const regen = result?.regen;
+    if (!result || !regen?.changed || regen.content === undefined) {
+      skipped.push(...active.map((p) => `${manifestPath}: ${p.line} — Lockfile-Regen ${lockTarget.path} fehlgeschlagen`));
+      const reason = regen?.note ?? failure;
       notes.push(
         `${manifestPath}: Lockfile-Regen von ${lockTarget.path} fehlgeschlagen` +
-          `${regen.note ? ` (${regen.note})` : ''} — Pin nicht angewandt`
+          `${reason ? ` (${reason})` : ''} — Pin nicht angewandt`
       );
       continue;
     }
+    if (result.raised.length > 0) notes.push(`${manifestPath}: Override mitgezogen — ${result.raised.join(', ')}`);
+    if (relative === 'package.json') updatedPkg = result.rootPkg;
     // Reihenfolge: erst Lockfile, dann Manifest. Bricht der zweite PUT, ist
     // der PR unvollständig statt inkonsistent auf branch-Ebene — beide
     // Commits entstehen aber vor dem PR, ein offener PR zeigt stets beides.
@@ -1211,8 +1249,19 @@ export async function applyPins(
       updatedPkg,
       `chore(cve-audit): pin dependencies in ${manifestPath} to exact versions`
     );
+    // Mitgezogene Overrides stehen im Root-Manifest bzw. in pnpm-workspace.yaml.
+    if (relative !== 'package.json' && result.raised.length > 0) {
+      const root = await deps.contentsGet(repo.name, `${lockDir}package.json`, branch);
+      if (root && decodeB64(root.content) !== result.rootPkg) {
+        await deps.contentsPut(repo.name, `${lockDir}package.json`, branch, rootSha, result.rootPkg, 'chore(cve-audit): raise overrides');
+      }
+    }
+    if (result.workspaceYaml !== null && result.workspaceYaml !== oldYaml) {
+      const file = await deps.contentsGet(repo.name, 'pnpm-workspace.yaml', branch);
+      await deps.contentsPut(repo.name, 'pnpm-workspace.yaml', branch, file?.sha, result.workspaceYaml, 'chore(cve-audit): raise overrides');
+    }
     changed = true;
-    bumped.push(...fileBumped);
+    bumped.push(...active.map((p) => p.line));
     if (!lockfiles.includes(lockTarget.path)) lockfiles.push(lockTarget.path);
   }
 
@@ -1308,7 +1357,7 @@ function pinsPrBody(
     lines.push(
       '',
       `> ⚠️ ${skipped.length} pin candidate(s) NOT applied — the manifest was left untouched`,
-      '> for these (lockfile regeneration failed, no covering lockfile, or peer',
+      '> for these (lockfile regeneration failed, no covering lockfile, an override\n> that keeps another version installed, or peer',
       '> conflict without a matching version). Do **not** merge expecting them to be',
       '> pinned; fix the cause and let the next run produce a clean PR.'
     );

@@ -58,6 +58,7 @@ import {
 import { sendTelegramReport } from './telegram.js';
 import { pinningTest } from './pinning-test.js';
 import { lockfileTest } from './lockfile-test.js';
+import { overridePinTest } from './override-pin-test.js';
 import { overrideGuardTest } from './override-guard-test.js';
 import { alpineOf, newestAlpineVariant } from './image-scan.js';
 import { PRIORITY_TELEGRAM_MAX_LINES, classifyPriority, priorityMarkdownLines, priorityTelegramLines } from './priority.js';
@@ -132,6 +133,7 @@ COMMANDS
                 mehreren Majors im Lockfile liegt (v1.9.11) — offline.
   lockfile-test Workspace-Lockfile-Regen (echtes npm, offline), Schadens-Guard,
                 npm-Aliase, Fehlernotiz
+  override-pin-test  Bumps sind wirklich installiert (npm/pnpm-Overrides), offline
   renovate-test Renovate-Analyse (v1.7.0) OFFLINE: eingebettetes JSONL-Fixture
                 in echter Log-Form (msg = "packageFiles with updates", Daten
                 unter config). Prüft Parser (höchste newVersion je dep,
@@ -291,6 +293,11 @@ async function main(): Promise<void> {
     case 'lockfile-test': {
       // Workspace-Lockfile-Regen + npm-Aliase, netzfrei.
       process.exitCode = await lockfileTest();
+      return;
+    }
+    case 'override-pin-test': {
+      // Gemeldeter Bump = installiert (Overrides), netzfrei.
+      process.exitCode = await overridePinTest();
       return;
     }
     case 'override-guard-test': {

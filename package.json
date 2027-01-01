@@ -1,6 +1,6 @@
 {
   "name": "audit-scanner",
-  "version": "1.9.12",
+  "version": "1.9.13",
   "private": true,
   "description": "Nightly CVE-Audit-Scanner: GitHub-Repos scannen (trivy), Advisories matchen, Telegram-Report, optionale Auto-Fix-PRs.",
   "type": "module",
@@ -22,6 +22,7 @@
     "release-version-test": "node dist/index.js release-version-test",
     "pinning-test": "node dist/index.js pinning-test",
     "lockfile-test": "node dist/index.js lockfile-test",
+    "override-pin-test": "node dist/index.js override-pin-test",
     "update-branch-test": "node dist/index.js update-branch-test",
     "renovate-test": "node dist/index.js renovate-test",
     "wrapper-test": "sh test/scan-wrapper-test.sh"
