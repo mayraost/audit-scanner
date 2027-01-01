@@ -1,6 +1,6 @@
 # audit-scanner
 
-![Version](https://img.shields.io/badge/version-1.9.12-blue)
+![Version](https://img.shields.io/badge/version-1.9.13-blue)
 ![Node](https://img.shields.io/badge/node-%E2%89%A524%20%2F%2026.15.1-brightgreen)
 ![Trivy](https://img.shields.io/badge/trivy-0.77.0-informational)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7.x%2Fstrict-blue)
@@ -555,6 +555,7 @@ node dist/index.js priority-test # 🔴/🟢/⏳-Einstufung, Gruppierung, Alpine
 node dist/index.js image-freshness-test # Variant-Matching/Freshness (kein Netz)
 node dist/index.js pinning-test  # Pins-PR-Qualität (Fakes, kein Netz)
 node dist/index.js lockfile-test # Workspace-Lockfile-Regen (echtes npm, offline), npm-Aliase
+node dist/index.js override-pin-test # gemeldeter Bump = installiert (Overrides), Fake-npm
 node dist/index.js renovate-test # Renovate-Parser + Lockfile-Abdeckung (Fakes)
 ```
 
@@ -720,6 +721,7 @@ Kompakte Release-Historie (git history; Version in package.json):
 | v1.9.9 | Kurzreport verspricht nichts ohne PR: Renovate-/Beta-Zeilen erscheinen nur, wenn ein PR existiert oder die Anlage am Lockfile-Regen scheiterte (vorher „scobio2026: Renovate: 1 Minor/Patch“ trotz `keine Updates`). |
 | v1.9.11 | Scan sieht jetzt devDependencies (`trivy fs --include-dev-deps`; vorher fehlten z. B. High-Advisories zu `minimatch` in private-ai-interface). Kein flaches `overrides` mehr für transitive Pakete, die im npm-Lockfile in einem anderen Major vorkommen (nur Hinweis „manuell“), neuer `override-guard-test`. |
 | v1.9.12 | Lockfile-Regen in Workspace-Repos bekommt alle Workspace-Manifeste (vorher fehlten `apps/*`/`packages/*` im Root-Lockfile); ein beschädigtes Ergebnis (Root-Name, Workspaces, Links, direkte Dependencies) wird verworfen statt gepusht. `npm:`-Aliase behalten ihr Präfix. Fehlernotiz zeigt die `npm error`-Zeilen. Neuer `lockfile-test`. |
+| v1.9.13 | Ein Bump gilt nur als erledigt, wenn das regenerierte Lockfile ihn installiert. Überstimmende `overrides` (npm, pnpm) werden mitgezogen (exakte Version, aufwärts, gleicher Major), sonst fällt der Bump mit Grund raus. Vorhandene Overrides werden nie zurückgestuft. Neuer `override-pin-test`. |
 
 ## Tests & Sicherheit
 
